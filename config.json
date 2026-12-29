@@ -1,0 +1,22 @@
+{
+  "port": 8766,
+  "llm_backend": "codex",
+  "llm_fallback_backend": "cli",
+  "codex_model": "gpt-6.2-sol",
+  "llm_model": "haiku",
+  "llm_effort": "low",
+  "llm_timeout": 45,
+  "chunk_chars": 9000,
+  "max_workers": 4,
+  "cache_ttl_sec": 120,
+  "rewrite_attempts": 2,
+  "intercept_codex_responses": true,
+  "debug_log": true,
+  "claude_bin": "claude",
+  "claude_config_dir": "",
+  "codex_bin": "codex",
+  "codex_auth_home": "~/.codex",
+  "codex_upstream_host": "chatgpt.com",
+  "codex_upstream_base": "/backend-api/codex",
+  "codex_search_path": "alpha/search"
+}

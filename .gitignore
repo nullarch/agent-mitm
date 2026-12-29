@@ -1,0 +1,15 @@
+# Local machine overrides & runtime state
+config.local.json
+logs/
+state/
+t/
+
+# Built binaries
+macos/*.app/
+windows/*.exe
+
+# OS & Python artifacts
+.DS_Store
+__pycache__/
+*.pyc
+*.tmp

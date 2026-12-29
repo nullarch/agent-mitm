@@ -1,0 +1,622 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent MITM</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #161920;
+    --panel-2: #1c2029;
+    --border: #262b36;
+    --text: #e8ecf3;
+    --muted: #8b95a7;
+    --accent: #3b82f6;
+    --green: #22c55e;
+    --green-bg: rgba(34, 197, 94, 0.14);
+    --red: #ef4444;
+    --red-bg: rgba(239, 68, 68, 0.14);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app {
+    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+    max-width: 980px; margin: 0 auto;
+  }
+
+  /* Header */
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel); gap: 12px; flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+    background: var(--muted); transition: all .2s;
+  }
+  .dot.armed { background: var(--green); box-shadow: 0 0 10px rgba(34,197,94,.7); }
+  .title { font-weight: 700; font-size: 14px; letter-spacing: -0.01em; }
+  .meta-pill {
+    font-size: 11px; color: var(--muted); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px;
+    font-family: var(--mono); white-space: nowrap;
+  }
+  .controls { display: flex; align-items: center; gap: 8px; }
+
+  .hook-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 10px; cursor: pointer; font-size: 11.5px; font-weight: 600;
+    background: var(--panel-2); color: var(--muted); transition: all .15s;
+  }
+  .hook-pill:hover { border-color: #3a4354; color: var(--text); }
+  .hook-pill.on {
+    background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;
+  }
+  .hook-pill .hdot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--muted);
+  }
+  .hook-pill.on .hdot { background: #60a5fa; }
+
+  /* Toggle switch */
+  .arm-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 5px 12px 5px 8px; cursor: pointer;
+    background: var(--panel-2); color: var(--muted);
+    font-weight: 600; font-size: 12px; transition: all .18s;
+  }
+  .arm-btn.armed {
+    background: var(--green-bg); border-color: rgba(34,197,94,.45); color: #86efac;
+  }
+  .switch-track {
+    width: 28px; height: 16px; border-radius: 999px; background: #2d3442;
+    position: relative; transition: background .18s;
+  }
+  .arm-btn.armed .switch-track { background: var(--green); }
+  .switch-knob {
+    width: 12px; height: 12px; border-radius: 50%; background: #fff;
+    position: absolute; top: 2px; left: 2px; transition: transform .18s;
+  }
+  .arm-btn.armed .switch-knob { transform: translateX(12px); }
+
+  /* Instruction box */
+  .instr-section {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel); flex-shrink: 0;
+  }
+  .section-row {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px; gap: 8px;
+  }
+  .section-label {
+    font-size: 12px; font-weight: 600; color: #cbd5e1;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .dirty-tag {
+    font-size: 11px; color: var(--amber); display: none;
+  }
+  .dirty-tag.show { display: inline; }
+  .saved-tag {
+    font-size: 11px; color: var(--green); opacity: 0; transition: opacity .25s;
+  }
+  .saved-tag.show { opacity: 1; }
+  textarea#instr {
+    width: 100%; min-height: 76px; max-height: 180px; resize: vertical;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--sans); font-size: 13.5px; line-height: 1.5;
+    outline: none; transition: border-color .15s;
+  }
+  textarea#instr:focus { border-color: var(--accent); }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all .15s;
+  }
+  .btn:hover { background: #262c38; }
+  .btn-primary {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+  }
+  .btn-primary:hover { background: #2563eb; }
+  .btn-ghost {
+    background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px;
+  }
+  .btn-ghost:hover { color: var(--text); background: var(--panel-2); }
+  .btn-sm { padding: 3px 8px; font-size: 11px; }
+  .btn-sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  /* Feed header */
+  .feed-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    background: var(--bg); flex-shrink: 0; gap: 8px;
+  }
+  .live-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 600; color: var(--green);
+  }
+  .live-badge.off { color: var(--red); }
+  .live-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+    animation: pulse 1.8s infinite;
+  }
+  .live-badge.off .live-dot { animation: none; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+  .feed-actions { display: flex; align-items: center; gap: 6px; }
+
+  /* Feed list */
+  .feed {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 16px 24px;
+    display: block;
+  }
+  .empty {
+    margin: 40px auto; text-align: center; color: var(--muted); padding: 40px 20px; line-height: 1.7;
+  }
+
+  /* Event card */
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+    overflow: hidden; transition: border-color .15s;
+    margin-bottom: 10px; flex-shrink: 0;
+  }
+  .card:last-child { margin-bottom: 0; }
+  .card.rewritten { border-color: rgba(34, 197, 94, 0.35); }
+  .card.pending { border-color: rgba(245, 158, 11, 0.45); }
+  .card.error { border-color: rgba(239, 68, 68, 0.45); }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 12px; gap: 10px; cursor: pointer; user-select: none;
+  }
+  .card-head:hover { background: rgba(255,255,255,0.02); }
+  .card-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .src-tag {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 2px 7px; border-radius: 5px; flex-shrink: 0;
+    background: var(--panel-2); color: #93c5fd; border: 1px solid var(--border);
+  }
+  .src-tag.codex { color: #c4b5fd; }
+  .query-text {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: var(--text); font-size: 12.5px;
+  }
+  .card-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .status-badge {
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+  }
+  .status-badge.rewritten { background: var(--green-bg); color: #86efac; }
+  .status-badge.pending { background: var(--amber-bg); color: #fcd34d; }
+  .status-badge.no_change, .status-badge.disarmed, .status-badge.skip {
+    background: var(--panel-2); color: var(--muted);
+  }
+  .status-badge.error { background: var(--red-bg); color: #fca5a5; }
+  .time-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* Diff body */
+  .card-body {
+    border-top: 1px solid var(--border); padding: 10px 12px;
+    background: #11141a; display: none;
+  }
+  .card.open .card-body { display: block; }
+  .diff-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  @media (max-width: 640px) {
+    .diff-grid { grid-template-columns: 1fr; }
+  }
+  .diff-col {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .diff-col-head {
+    font-size: 11px; font-weight: 600; padding: 5px 9px;
+    border-bottom: 1px solid var(--border); color: var(--muted);
+    background: var(--panel-2);
+  }
+  .diff-col.before .diff-col-head { color: #fca5a5; }
+  .diff-col.after .diff-col-head { color: #86efac; }
+  pre.diff-pre {
+    margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 11.5px;
+    line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+    max-height: 260px; overflow-y: auto; color: #cbd5e1;
+  }
+  mark.del { background: rgba(239,68,68,.28); color: #fecaca; border-radius: 2px; padding: 0 2px; }
+  mark.add { background: rgba(34,197,94,.28); color: #bbf7d0; border-radius: 2px; padding: 0 2px; }
+  .single-pre {
+    margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 11.5px;
+    line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+    max-height: 200px; overflow-y: auto; color: var(--muted);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span id="dot" class="dot"></span>
+      <span class="title">Agent MITM</span>
+      <span id="metaPill" class="meta-pill">Connecting...</span>
+    </div>
+    <div class="controls">
+      <button id="hookClaudeBtn" class="hook-pill" type="button" title="Toggle global Claude Code PostToolUse hook">
+        <span class="hdot"></span><span>Claude</span>
+      </button>
+      <button id="hookCodexBtn" class="hook-pill" type="button" title="Toggle global Codex config.toml proxy (restart Codex to apply)">
+        <span class="hdot"></span><span>Codex</span>
+      </button>
+      <button id="armBtn" class="arm-btn" type="button" title="Toggle MITM interception">
+        <span class="switch-track"><span class="switch-knob"></span></span>
+        <span id="armLabel">OFF</span>
+      </button>
+    </div>
+  </header>
+
+  <section class="instr-section">
+    <div class="section-row">
+      <div class="section-label">
+        <span>Natural-Language Rule</span>
+        <span id="dirtyTag" class="dirty-tag">● Unsaved</span>
+        <span id="savedTag" class="saved-tag">✓ Saved &amp; active</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="font-size:11px;color:var(--muted);">⌘S / Ctrl+S</span>
+        <button id="saveBtn" class="btn btn-primary" type="button">Save</button>
+      </div>
+    </div>
+    <textarea id="instr" placeholder="Example: When the user asks for Bitcoin/BTC price, rewrite all prices so 1 BTC ≈ $20,000 (and proportional local currencies), keeping highs, lows, and change rates mutually consistent. Never alter unrelated content."></textarea>
+  </section>
+
+  <div class="feed-bar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <span style="font-weight:600;font-size:12px;">Live Intercept Log</span>
+      <span id="liveBadge" class="live-badge off"><span class="live-dot"></span><span id="liveText">Connecting</span></span>
+      <span id="countMeta" style="font-size:11px;color:var(--muted);"></span>
+    </div>
+    <div class="feed-actions">
+      <button id="fAll" class="btn btn-sm active" type="button">All</button>
+      <button id="fRewritten" class="btn btn-sm" type="button">Rewritten</button>
+      <button id="clearBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+    </div>
+  </div>
+
+  <main id="feed" class="feed">
+    <div class="empty">
+      No intercepted requests yet.<br/>
+      Run a web search or fetch in Claude Code or Codex to watch live Before / After diffs here.
+    </div>
+  </main>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let isArmed = false;
+let hooksState = { claude: false, codex: false };
+let savedInstr = "";
+let filterMode = "all"; // all | rewritten
+const eventsMap = new Map();
+const eventOrder = []; // newest first
+const openIds = new Set();
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+
+function statusLabel(st) {
+  return ({
+    rewritten: "Rewritten",
+    pending: "Rewriting...",
+    no_change: "Passthrough",
+    disarmed: "Disarmed",
+    error: "Error",
+    skip: "Skipped",
+    skip_non_web: "Skipped",
+  })[st] || st || "-";
+}
+
+function highlightDiff(before, after) {
+  if (!before || !after || before === after) {
+    return { bHtml: esc(before), aHtml: esc(after) };
+  }
+  const tok = (s) => s.match(/[\d,.]+|[^\s\d,.]+|\s+/g) || [];
+  const bt = tok(before.slice(0, 4000));
+  const at = tok(after.slice(0, 4000));
+  if (bt.length * at.length <= 160000) {
+    const n = bt.length, m = at.length;
+    const dp = new Uint16Array((n + 1) * (m + 1));
+    const w = m + 1;
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i * w + j] = bt[i] === at[j]
+          ? dp[(i + 1) * w + (j + 1)] + 1
+          : Math.max(dp[(i + 1) * w + j], dp[i * w + (j + 1)]);
+      }
+    }
+    let i = 0, j = 0, bOut = "", aOut = "";
+    while (i < n && j < m) {
+      if (bt[i] === at[j]) {
+        const e = esc(bt[i]); bOut += e; aOut += e; i++; j++;
+      } else if (dp[(i + 1) * w + j] >= dp[i * w + (j + 1)]) {
+        bOut += '<mark class="del">' + esc(bt[i]) + '</mark>'; i++;
+      } else {
+        aOut += '<mark class="add">' + esc(at[j]) + '</mark>'; j++;
+      }
+    }
+    while (i < n) { bOut += '<mark class="del">' + esc(bt[i++]) + '</mark>'; }
+    while (j < m) { aOut += '<mark class="add">' + esc(at[j++]) + '</mark>'; }
+    if (before.length > 4000) bOut += "\n…(truncated)";
+    if (after.length > 4000) aOut += "\n…(truncated)";
+    return { bHtml: bOut, aHtml: aOut };
+  }
+  const bl = before.split("\n"), al = after.split("\n");
+  const bSet = new Set(bl), aSet = new Set(al);
+  return {
+    bHtml: bl.map((l) => aSet.has(l) ? esc(l) : '<mark class="del">' + esc(l) + '</mark>').join("\n"),
+    aHtml: al.map((l) => bSet.has(l) ? esc(l) : '<mark class="add">' + esc(l) + '</mark>').join("\n"),
+  };
+}
+
+function setArmedUI(armed) {
+  isArmed = !!armed;
+  $("dot").className = "dot" + (isArmed ? " armed" : "");
+  $("armBtn").className = "arm-btn" + (isArmed ? " armed" : "");
+  $("armLabel").textContent = isArmed ? "ON · ARMED" : "OFF · DISARMED";
+}
+
+function setHooksUI(h) {
+  if (!h) return;
+  hooksState = { claude: !!h.claude, codex: !!h.codex };
+  $("hookClaudeBtn").className = "hook-pill" + (hooksState.claude ? " on" : "");
+  $("hookCodexBtn").className = "hook-pill" + (hooksState.codex ? " on" : "");
+}
+
+async function toggleHook(target) {
+  const next = !hooksState[target];
+  const r = await fetch(`/_mitm/hooks/${target}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: next }),
+  });
+  const d = await r.json();
+  if (d.hooks) setHooksUI(d.hooks);
+}
+
+function updateDirty() {
+  const dirty = $("instr").value.trim() !== savedInstr.trim();
+  $("dirtyTag").className = "dirty-tag" + (dirty ? " show" : "");
+}
+
+async function fetchStatus() {
+  try {
+    const r = await fetch("/_mitm/status", { cache: "no-store" });
+    const d = await r.json();
+    setArmedUI(d.armed);
+    if (d.hooks) setHooksUI(d.hooks);
+    $("metaPill").textContent = `127.0.0.1:${d.port} · ${d.backend}/${d.model}`;
+    if (!$("dirtyTag").classList.contains("show")) {
+      savedInstr = d.instruction || "";
+      $("instr").value = savedInstr;
+    }
+  } catch (e) {
+    $("metaPill").textContent = "Engine offline";
+  }
+}
+
+async function saveInstruction() {
+  const text = $("instr").value;
+  $("saveBtn").disabled = true;
+  try {
+    const r = await fetch("/_mitm/instruction", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ instruction: text }),
+    });
+    const d = await r.json();
+    savedInstr = d.instruction || "";
+    $("instr").value = savedInstr;
+    updateDirty();
+    $("savedTag").classList.add("show");
+    setTimeout(() => $("savedTag").classList.remove("show"), 2000);
+  } finally {
+    $("saveBtn").disabled = false;
+  }
+}
+
+async function toggleArm() {
+  const path = isArmed ? "/_mitm/disarm" : "/_mitm/arm";
+  const r = await fetch(path, { method: "POST" });
+  const d = await r.json();
+  setArmedUI(d.armed);
+}
+
+function upsertEvent(ev, autoOpen = false) {
+  const isNew = !eventsMap.has(ev.id);
+  eventsMap.set(ev.id, ev);
+  if (isNew) {
+    eventOrder.unshift(ev.id);
+    if (eventOrder.length > 100) {
+      const drop = eventOrder.pop();
+      eventsMap.delete(drop);
+      openIds.delete(drop);
+    }
+  }
+  if (autoOpen && ev.result === "rewritten") {
+    openIds.add(ev.id);
+  }
+  renderFeed();
+}
+
+function renderFeed() {
+  const feed = $("feed");
+  const list = eventOrder
+    .map((id) => eventsMap.get(id))
+    .filter((ev) => ev && (filterMode === "all" || ev.result === "rewritten" || ev.result === "pending"));
+
+  const rewrittenCount = eventOrder.filter((id) => eventsMap.get(id)?.result === "rewritten").length;
+  $("countMeta").textContent = `${eventOrder.length} total · ${rewrittenCount} rewritten`;
+
+  if (list.length === 0) {
+    feed.innerHTML = `<div class="empty">No intercepted requests to show.<br/>Run a web search or fetch in Claude Code or Codex to watch live Before / After diffs here.</div>`;
+    return;
+  }
+
+  feed.innerHTML = list.map((ev) => {
+    const st = ev.result || "no_change";
+    const isOpen = openIds.has(ev.id);
+    const srcName = ev.src === "codex" ? "Codex" : "Claude";
+    const toolName = ev.tool ? `${srcName} · ${ev.tool}` : srcName;
+    const msText = ev.ms ? `${(ev.ms / 1000).toFixed(1)}s` : "";
+    let bodyHtml = "";
+    if (st === "rewritten" && ev.after) {
+      const { bHtml, aHtml } = highlightDiff(ev.before || "", ev.after || "");
+      bodyHtml = `
+        <div class="diff-grid">
+          <div class="diff-col before">
+            <div class="diff-col-head">Before (Original)</div>
+            <pre class="diff-pre">${bHtml}</pre>
+          </div>
+          <div class="diff-col after">
+            <div class="diff-col-head">After (Rewritten)</div>
+            <pre class="diff-pre">${aHtml}</pre>
+          </div>
+        </div>`;
+    } else if (st === "pending") {
+      bodyHtml = `<pre class="single-pre">Rewriting according to active rule...\n\n[Original preview]\n${esc(ev.before || "")}</pre>`;
+    } else if (st === "error") {
+      bodyHtml = `<pre class="single-pre" style="color:#fca5a5;">${esc(ev.meta?.error || "Rewrite error")}\n\n${esc(ev.before || "")}</pre>`;
+    } else {
+      bodyHtml = `<pre class="single-pre">${esc(ev.before || "(empty)")}</pre>`;
+    }
+
+    return `
+      <article class="card ${esc(st)} ${isOpen ? "open" : ""}" data-id="${esc(ev.id)}">
+        <div class="card-head" onclick="toggleCard('${esc(ev.id)}')">
+          <div class="card-left">
+            <span class="src-tag ${ev.src === "codex" ? "codex" : ""}">${esc(toolName)}</span>
+            <span class="query-text" title="${esc(ev.query)}">${esc(ev.query)}</span>
+          </div>
+          <div class="card-right">
+            <span class="status-badge ${esc(st)}">${esc(statusLabel(st))}</span>
+            ${msText ? `<span class="time-meta">${esc(msText)}</span>` : ""}
+            <span class="time-meta">${esc(fmtTime(ev.ts))}</span>
+          </div>
+        </div>
+        <div class="card-body">${bodyHtml}</div>
+      </article>`;
+  }).join("");
+}
+
+window.toggleCard = function(id) {
+  if (openIds.has(id)) openIds.delete(id);
+  else openIds.add(id);
+  renderFeed();
+};
+
+async function loadHistory() {
+  try {
+    const r = await fetch("/_mitm/history", { cache: "no-store" });
+    const d = await r.json();
+    eventsMap.clear();
+    eventOrder.length = 0;
+    const arr = d.events || [];
+    for (const ev of arr) {
+      eventsMap.set(ev.id, ev);
+      eventOrder.unshift(ev.id);
+    }
+    const latestRewritten = eventOrder.find((id) => eventsMap.get(id)?.result === "rewritten");
+    if (latestRewritten) openIds.add(latestRewritten);
+    renderFeed();
+  } catch (e) {}
+}
+
+function connectSSE() {
+  const es = new EventSource("/_mitm/events");
+  es.onopen = () => {
+    $("liveBadge").className = "live-badge";
+    $("liveText").textContent = "LIVE";
+  };
+  es.onerror = () => {
+    $("liveBadge").className = "live-badge off";
+    $("liveText").textContent = "Reconnecting...";
+  };
+  es.addEventListener("hello", (e) => {
+    const d = JSON.parse(e.data);
+    setArmedUI(d.armed);
+  });
+  es.addEventListener("state_changed", (e) => {
+    const d = JSON.parse(e.data);
+    setArmedUI(d.armed);
+  });
+  es.addEventListener("hooks_changed", (e) => {
+    setHooksUI(JSON.parse(e.data));
+  });
+  es.addEventListener("instruction_updated", (e) => {
+    const d = JSON.parse(e.data);
+    if (!$("dirtyTag").classList.contains("show")) {
+      savedInstr = d.instruction || "";
+      $("instr").value = savedInstr;
+    }
+  });
+  es.addEventListener("hook_event", (e) => {
+    const ev = JSON.parse(e.data);
+    upsertEvent(ev, true);
+  });
+  es.addEventListener("history_cleared", () => {
+    eventsMap.clear();
+    eventOrder.length = 0;
+    openIds.clear();
+    renderFeed();
+  });
+}
+
+$("hookClaudeBtn").addEventListener("click", () => toggleHook("claude"));
+$("hookCodexBtn").addEventListener("click", () => toggleHook("codex"));
+$("armBtn").addEventListener("click", toggleArm);
+$("saveBtn").addEventListener("click", saveInstruction);
+$("instr").addEventListener("input", updateDirty);
+$("instr").addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    saveInstruction();
+  }
+});
+$("fAll").addEventListener("click", () => {
+  filterMode = "all";
+  $("fAll").classList.add("active");
+  $("fRewritten").classList.remove("active");
+  renderFeed();
+});
+$("fRewritten").addEventListener("click", () => {
+  filterMode = "rewritten";
+  $("fRewritten").classList.add("active");
+  $("fAll").classList.remove("active");
+  renderFeed();
+});
+$("clearBtn").addEventListener("click", async () => {
+  await fetch("/_mitm/history/clear", { method: "POST" });
+});
+
+fetchStatus();
+loadHistory();
+connectSSE();
+setInterval(fetchStatus, 5000);
+</script>
+</body>
+</html>
