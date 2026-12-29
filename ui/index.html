@@ -389,17 +389,23 @@ function setHooksUI(h) {
 
 async function toggleHook(target) {
   const next = !hooksState[target];
-  const r = await fetch(`/_mitm/hooks/${target}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: next }),
-  });
-  const d = await r.json();
-  if (d.hooks) setHooksUI(d.hooks);
+  try {
+    const r = await fetch(`/_mitm/hooks/${target}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const d = await r.json();
+    if (d.hooks) setHooksUI(d.hooks);
+    const errors = d.detail?.errors || [];
+    if (errors.length) alert("Could not update the config file:\n\n" + errors.join("\n"));
+  } catch (e) {
+    alert("Engine is not responding.");
+  }
 }
 
 function updateDirty() {
-  const dirty = $("instr").value.trim() !== savedInstr.trim();
+  const dirty = $("instr").value !== savedInstr;
   $("dirtyTag").className = "dirty-tag" + (dirty ? " show" : "");
 }
 
@@ -430,10 +436,13 @@ async function saveInstruction() {
     });
     const d = await r.json();
     savedInstr = d.instruction || "";
-    $("instr").value = savedInstr;
+    // Keep anything typed while the request was in flight
+    if ($("instr").value === text) $("instr").value = savedInstr;
     updateDirty();
     $("savedTag").classList.add("show");
     setTimeout(() => $("savedTag").classList.remove("show"), 2000);
+  } catch (e) {
+    alert("Rule was NOT saved: the engine is not responding.");
   } finally {
     $("saveBtn").disabled = false;
   }
@@ -441,9 +450,13 @@ async function saveInstruction() {
 
 async function toggleArm() {
   const path = isArmed ? "/_mitm/disarm" : "/_mitm/arm";
-  const r = await fetch(path, { method: "POST" });
-  const d = await r.json();
-  setArmedUI(d.armed);
+  try {
+    const r = await fetch(path, { method: "POST" });
+    const d = await r.json();
+    setArmedUI(d.armed);
+  } catch (e) {
+    alert("Engine is not responding.");
+  }
 }
 
 function upsertEvent(ev, autoOpen = false) {
@@ -483,10 +496,15 @@ function renderFeed() {
     const srcName = ev.src === "codex" ? "Codex" : "Claude";
     const toolName = ev.tool ? `${srcName} · ${ev.tool}` : srcName;
     const msText = ev.ms ? `${(ev.ms / 1000).toFixed(1)}s` : "";
+    const partial = st === "rewritten" && ev.meta?.partial;
     let bodyHtml = "";
-    if (st === "rewritten" && ev.after) {
+    if (!isOpen) {
+      // Diffs are expensive: only build them for expanded cards
+    } else if (st === "rewritten" && ev.after) {
       const { bHtml, aHtml } = highlightDiff(ev.before || "", ev.after || "");
-      bodyHtml = `
+      const warning = partial
+        ? `<pre class="single-pre" style="color:#fcd34d;">Some parts still show the original text. ${esc(ev.meta.error)}</pre>` : "";
+      bodyHtml = `${warning}
         <div class="diff-grid">
           <div class="diff-col before">
             <div class="diff-col-head">Before (Original)</div>
@@ -513,7 +531,7 @@ function renderFeed() {
             <span class="query-text" title="${esc(ev.query)}">${esc(ev.query)}</span>
           </div>
           <div class="card-right">
-            <span class="status-badge ${esc(st)}">${esc(statusLabel(st))}</span>
+            <span class="status-badge ${partial ? "pending" : esc(st)}">${esc(partial ? "Partly rewritten" : statusLabel(st))}</span>
             ${msText ? `<span class="time-meta">${esc(msText)}</span>` : ""}
             <span class="time-meta">${esc(fmtTime(ev.ts))}</span>
           </div>
@@ -559,6 +577,9 @@ function connectSSE() {
   es.addEventListener("hello", (e) => {
     const d = JSON.parse(e.data);
     setArmedUI(d.armed);
+    // Also fires on reconnect: catch up on anything missed while disconnected
+    fetchStatus();
+    loadHistory();
   });
   es.addEventListener("state_changed", (e) => {
     const d = JSON.parse(e.data);
@@ -613,8 +634,6 @@ $("clearBtn").addEventListener("click", async () => {
   await fetch("/_mitm/history/clear", { method: "POST" });
 });
 
-fetchStatus();
-loadHistory();
 connectSSE();
 setInterval(fetchStatus, 5000);
 </script>

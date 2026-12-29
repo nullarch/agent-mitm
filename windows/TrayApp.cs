@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace AgentMITM
 {
@@ -21,8 +22,11 @@ namespace AgentMITM
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly string _rootDir;
         private readonly int _port;
+        private readonly SynchronizationContext _ui;
 
         private Process _engineProc;
+        private int _crashRestarts;
+        private DateTime _lastOpen = DateTime.MinValue;
         private bool _isArmed;
         private bool _online;
         private Icon _currentIcon;
@@ -59,9 +63,15 @@ namespace AgentMITM
             };
             _tray.MouseUp += (s, e) =>
             {
-                if (e.Button == MouseButtons.Left) OpenUI();
+                // A double-click raises this twice: open one window, not two
+                if (e.Button != MouseButtons.Left || (DateTime.Now - _lastOpen).TotalMilliseconds < 800) return;
+                _lastOpen = DateTime.Now;
+                OpenUI();
             };
-            _tray.DoubleClick += (s, e) => OpenUI();
+
+            _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            // Logging off or shutting down never reaches Quit(), and would leave Codex pointing at a dead proxy
+            SystemEvents.SessionEnding += (s, e) => DisconnectCodex();
 
             UpdateTrayVisual();
             EnsureEngineStarted();
@@ -85,13 +95,17 @@ namespace AgentMITM
 
         private static int ReadPort(string root)
         {
-            try
+            // config.local.json overrides config.json, as in the engine
+            foreach (var name in new[] { "config.local.json", "config.json" })
             {
-                var cfg = File.ReadAllText(Path.Combine(root, "config.json"), Encoding.UTF8);
-                var m = Regex.Match(cfg, "\"port\"\\s*:\\s*(\\d+)");
-                if (m.Success) return int.Parse(m.Groups[1].Value);
+                try
+                {
+                    var cfg = File.ReadAllText(Path.Combine(root, name), Encoding.UTF8);
+                    var m = Regex.Match(cfg, "\"port\"\\s*:\\s*(\\d+)");
+                    if (m.Success) return int.Parse(m.Groups[1].Value);
+                }
+                catch { }
             }
-            catch { }
             return 8766;
         }
 
@@ -140,11 +154,41 @@ namespace AgentMITM
 
         private string BaseUrl() { return "http://127.0.0.1:" + _port; }
 
+        private bool Post(string path, string json, int timeoutMs)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + path);
+                req.Method = "POST";
+                req.Proxy = null;
+                req.ContentType = "application/json";
+                req.Timeout = timeoutMs;
+                var bytes = Encoding.UTF8.GetBytes(json);
+                req.ContentLength = bytes.Length;
+                using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
+                using (var resp = (HttpWebResponse)req.GetResponse()) return resp.StatusCode == HttpStatusCode.OK;
+            }
+            catch { return false; }
+        }
+
+        private void DisconnectCodex()
+        {
+            if (Post("/_mitm/hooks/codex", "{\"enabled\":false}", 2000)) return;
+            // The engine is gone, which is exactly when Codex must not keep pointing at it
+            try
+            {
+                var p = StartPython("--unhook-codex");
+                if (p != null) p.WaitForExit(4000);
+            }
+            catch { }
+        }
+
         private bool CheckOnlineSync()
         {
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + "/_mitm/status");
+                req.Proxy = null;
                 req.Timeout = 1000;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
@@ -163,29 +207,67 @@ namespace AgentMITM
             });
         }
 
-        private void StartEngineProcess()
+        private Process StartPython(string engineArgs)
         {
             var enginePath = Path.Combine(_rootDir, "engine.py");
-            if (!File.Exists(enginePath)) return;
+            if (!File.Exists(enginePath)) return null;
 
             string[] pyCandidates = { "pythonw.exe", "python.exe", "py.exe" };
             foreach (var py in pyCandidates)
             {
                 try
                 {
-                    var psi = new ProcessStartInfo
+                    var p = Process.Start(new ProcessStartInfo
                     {
                         FileName = py,
-                        Arguments = "\"" + enginePath + "\"",
+                        Arguments = ("\"" + enginePath + "\" " + engineArgs).Trim(),
                         WorkingDirectory = _rootDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
                         WindowStyle = ProcessWindowStyle.Hidden
-                    };
-                    _engineProc = Process.Start(psi);
-                    if (_engineProc != null) break;
+                    });
+                    if (p != null) return p;
                 }
                 catch { }
+            }
+            return null;
+        }
+
+        private void StartEngineProcess()
+        {
+            _engineProc = StartPython("");
+        }
+
+        private void StopEngineProcess()
+        {
+            bool accepted = Post("/_mitm/shutdown", "{}", 2000);
+            var own = _engineProc;
+            _engineProc = null;
+            try
+            {
+                if (own != null)
+                {
+                    if (!own.WaitForExit(accepted ? 3000 : 0)) own.Kill();
+                }
+                else if (!accepted)
+                {
+                    KillEngineFromPidFile();
+                }
+            }
+            catch { }
+        }
+
+        // The pid file outlives a killed engine and Windows reuses pids, so make sure it is still the engine
+        private void KillEngineFromPidFile()
+        {
+            var pidFile = Path.Combine(_rootDir, "state", "engine.pid");
+            int pid;
+            if (!File.Exists(pidFile) || !int.TryParse(File.ReadAllText(pidFile).Trim(), out pid)) return;
+            using (var p = Process.GetProcessById(pid))
+            {
+                bool isPython = p.ProcessName.StartsWith("py", StringComparison.OrdinalIgnoreCase);
+                double age = Math.Abs((File.GetLastWriteTime(pidFile) - p.StartTime).TotalSeconds);
+                if (isPython && age < 30) p.Kill();
             }
         }
 
@@ -193,29 +275,28 @@ namespace AgentMITM
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                try
-                {
-                    if (_engineProc != null && !_engineProc.HasExited)
-                    {
-                        _engineProc.Kill();
-                        _engineProc = null;
-                    }
-                    var pidFile = Path.Combine(_rootDir, "state", "engine.pid");
-                    if (File.Exists(pidFile))
-                    {
-                        int pid;
-                        if (int.TryParse(File.ReadAllText(pidFile).Trim(), out pid))
-                        {
-                            try { Process.GetProcessById(pid).Kill(); } catch { }
-                        }
-                    }
-                }
-                catch { }
+                StopEngineProcess();
                 Thread.Sleep(300);
                 StartEngineProcess();
                 Thread.Sleep(800);
                 RefreshStatusAsync();
             });
+        }
+
+        // Codex cannot connect at all while its proxy is down, so bring a crashed engine back.
+        // Exit code 0 means it was stopped on purpose.
+        private void RestartIfCrashed(bool online)
+        {
+            if (online) { _crashRestarts = 0; return; }
+            var own = _engineProc;
+            try
+            {
+                if (own == null || !own.HasExited || own.ExitCode == 0 || _crashRestarts >= 5) return;
+            }
+            catch { return; }
+            _crashRestarts++;
+            _engineProc = null;
+            EnsureEngineStarted();
         }
 
         private void OpenUI()
@@ -257,15 +338,7 @@ namespace AgentMITM
             string ep = _isArmed ? "/_mitm/disarm" : "/_mitm/arm";
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                try
-                {
-                    var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + ep);
-                    req.Method = "POST";
-                    req.ContentLength = 0;
-                    req.Timeout = 2000;
-                    using (req.GetResponse()) { }
-                }
-                catch { }
+                Post(ep, "{}", 2000);
                 RefreshStatusAsync();
             });
         }
@@ -279,6 +352,7 @@ namespace AgentMITM
                 try
                 {
                     var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + "/_mitm/status");
+                    req.Proxy = null;
                     req.Timeout = 1500;
                     using (var resp = (HttpWebResponse)req.GetResponse())
                     using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
@@ -290,27 +364,14 @@ namespace AgentMITM
                 }
                 catch { }
 
-                try
+                _ui.Post(state =>
                 {
-                    if (_menu.IsHandleCreated)
-                    {
-                        _menu.BeginInvoke((Action)(() =>
-                        {
-                            if (_online != online || _isArmed != armed)
-                            {
-                                _online = online;
-                                _isArmed = armed;
-                                UpdateTrayVisual();
-                            }
-                        }));
-                    }
-                    else
-                    {
-                        _online = online;
-                        _isArmed = armed;
-                    }
-                }
-                catch { }
+                    RestartIfCrashed(online);
+                    if (_online == online && _isArmed == armed) return;
+                    _online = online;
+                    _isArmed = armed;
+                    UpdateTrayVisual();
+                }, null);
             });
         }
 
@@ -319,23 +380,8 @@ namespace AgentMITM
             _pollTimer.Stop();
             _tray.Visible = false;
             // Safely remove Codex proxy override when tray app exits
-            try
-            {
-                var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + "/_mitm/hooks/codex");
-                req.Method = "POST";
-                req.ContentType = "application/json";
-                var bytes = Encoding.UTF8.GetBytes("{\"enabled\":false}");
-                req.ContentLength = bytes.Length;
-                req.Timeout = 1000;
-                using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
-                using (req.GetResponse()) { }
-            }
-            catch { }
-            try
-            {
-                if (_engineProc != null && !_engineProc.HasExited) _engineProc.Kill();
-            }
-            catch { }
+            DisconnectCodex();
+            if (_engineProc != null) StopEngineProcess();
             ExitThread();
         }
     }

@@ -69,11 +69,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func readPort(root: String) -> Int {
-        let cfgPath = root + "/config.json"
-        if let data = FileManager.default.contents(atPath: cfgPath),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let p = obj["port"] as? Int {
-            return p
+        // config.local.json overrides config.json, as in the engine
+        for name in ["config.local.json", "config.json"] {
+            if let data = FileManager.default.contents(atPath: root + "/" + name),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let p = obj["port"] as? Int {
+                return p
+            }
         }
         return 8766
     }
@@ -257,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: mitmCli)
             p.arguments = ["restart"]
+            p.environment = engineEnvironment()
             p.terminationHandler = { [weak self] _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     self?.loadUI()
@@ -309,6 +312,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }.resume()
     }
 
+    // Apps launched from Finder get a minimal PATH without python3, codex or claude
+    private func engineEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let nvmRoot = home + "/.nvm/versions/node"
+        let nvmBins = ((try? FileManager.default.contentsOfDirectory(atPath: nvmRoot)) ?? [])
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            .map { nvmRoot + "/" + $0 + "/bin" }
+        let extra = ["/opt/homebrew/bin", "/usr/local/bin", home + "/.local/bin"] + nvmBins
+        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
+        return env
+    }
+
     private func startEngineProcess() {
         let enginePath = projectRoot + "/engine.py"
         guard FileManager.default.fileExists(atPath: enginePath) else { return }
@@ -316,10 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = ["python3", enginePath]
         p.currentDirectoryURL = URL(fileURLWithPath: projectRoot)
-        var env = ProcessInfo.processInfo.environment
-        let extraPaths = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:\(NSHomeDirectory())/.nvm/versions/node/v24.13.0/bin"
-        env["PATH"] = extraPaths + ":" + (env["PATH"] ?? "/usr/bin:/bin")
-        p.environment = env
+        p.environment = engineEnvironment()
         try? p.run()
         engineProc = p
     }

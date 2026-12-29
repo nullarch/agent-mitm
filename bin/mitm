@@ -29,21 +29,19 @@ PORT="$(read_cfg port 8766)"
 CLAUDE_BIN="$(read_cfg claude_bin claude)"
 CLAUDE_CFG="$(read_cfg claude_config_dir "")"
 
+# The pid file can be stale and its pid reused, and another program may own the port
+is_engine_pid() {
+  [[ -n "$1" ]] && ps -p "$1" -o command= 2>/dev/null | grep -q "engine\.py"
+}
+
 is_running() {
-  if [[ -f "$PIDFILE" ]]; then
-    local pid
-    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  local pid
+  for pid in $(cat "$PIDFILE" 2>/dev/null || true) $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    if is_engine_pid "$pid"; then
       echo "$pid"
       return 0
     fi
-  fi
-  local lpid
-  lpid="$(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$lpid" ]]; then
-    echo "$lpid"
-    return 0
-  fi
+  done
   return 1
 }
 
@@ -55,7 +53,10 @@ cmd_start() {
   fi
   nohup python3 "$ENGINE" >>"$STDOUT_LOG" 2>&1 &
   local pid=$!
-  for _ in {1..30}; do
+  for _ in {1..70}; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
     if curl -fsS "http://127.0.0.1:$PORT/_mitm/status" >/dev/null 2>&1; then
       echo "engine started (pid=$pid, port=$PORT)"
       return 0
@@ -68,34 +69,24 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local pids
-  pids="$(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
-  if [[ -f "$PIDFILE" ]]; then
-    local fpid
-    fpid="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [[ -n "$fpid" ]] && kill -0 "$fpid" 2>/dev/null; then
-      pids="$pids $fpid"
-    fi
-  fi
-  local stopped=0
-  for p in $pids; do
-    if kill -0 "$p" 2>/dev/null; then
-      kill "$p" 2>/dev/null || true
-      stopped=1
-    fi
-  done
-  rm -f "$PIDFILE"
-  if [[ "$stopped" -eq 1 ]]; then
-    for _ in {1..20}; do
-      if ! lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.1
-    done
-    echo "engine stopped (port=$PORT)"
-  else
+  local pid
+  if ! pid="$(is_running)"; then
+    rm -f "$PIDFILE"
     echo "engine not running"
+    return 0
   fi
+  curl -fsS -m 3 -X POST "http://127.0.0.1:$PORT/_mitm/shutdown" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+  for _ in {1..30}; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PIDFILE"
+  echo "engine stopped (port=$PORT)"
 }
 
 cmd_status() {
@@ -130,6 +121,10 @@ cmd_instruction() {
 
 cmd_claude() {
   cmd_start >/dev/null
+  if [[ "$PORT" != "8766" ]]; then
+    sed "s/127\.0\.0\.1:8766/127.0.0.1:$PORT/" "$HOOK_SETTINGS" > "$ROOT/state/claude-hooks.json"
+    HOOK_SETTINGS="$ROOT/state/claude-hooks.json"
+  fi
   if [[ -n "$CLAUDE_CFG" ]]; then
     CLAUDE_CONFIG_DIR="$CLAUDE_CFG" exec "$CLAUDE_BIN" --settings "$HOOK_SETTINGS" "$@"
   else

@@ -14,6 +14,7 @@ Pure Python stdlib (3.8+) for macOS & Windows. Optional `zstd` binary enables
 Codex /responses MCP/shell bypass interception.
 """
 import atexit
+import codecs
 import copy
 import hashlib
 import http.client
@@ -23,12 +24,16 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
+import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -40,6 +45,7 @@ UI_PATH = os.path.join(HERE, "ui", "index.html")
 LOGDIR = os.path.join(HERE, "logs")
 STATE = os.path.join(HERE, "state")
 PID_PATH = os.path.join(STATE, "engine.pid")
+CLEARED_PATH = os.path.join(STATE, "history_cleared")
 
 _SUBPROC_KWARGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -50,7 +56,10 @@ _sse_clients = set()    # set of queue.Queue
 _MAX_HISTORY = 100
 
 _cfg_lock = threading.Lock()
-_cfg_cache = {"mtime": None, "data": {}}
+_cfg_cache = {"mtime": None, "data": {}, "good": {}}
+
+_log_lock = threading.Lock()
+_LOG_MAX_BYTES = 10 * 1024 * 1024
 
 _stats_lock = threading.Lock()
 _stats = {
@@ -62,18 +71,53 @@ _stats = {
     "errors": 0,
 }
 
-# Short-TTL cache for rewritten chunks & processed Codex call_ids
+# Short-TTL cache for rewritten chunks. Codex resends its whole history on every turn, so
+# per-output results are kept for the length of a session (failures only briefly).
 _cache_lock = threading.Lock()
 _chunk_cache = {}       # key -> (ts, applies, rewritten_list)
-_call_output_cache = {} # call_id -> (ts, instr_hash, rewritten_output)
-_alpha_fingerprints = {}  # sha256(normalized_prefix) -> ts
+_call_output_cache = {} # sha(rule, call, output) -> (expires_at, ttl, rewritten_output_or_None)
+_alpha_fingerprints = {}  # snippet of rewritten /alpha/search text -> ts
+_SESSION_TTL = 12 * 3600
+_FAILURE_TTL = 60
+_CACHE_MAX_ENTRIES = 1000
 
 _ZSTD_BIN = shutil.which("zstd") or (
     "/opt/homebrew/bin/zstd" if os.path.exists("/opt/homebrew/bin/zstd") else None
 )
 
 
+def _json_bytes(obj, **kwargs):
+    """Serialize to UTF-8, escaping when the text holds lone surrogates (e.g. a cut emoji)."""
+    try:
+        return json.dumps(obj, ensure_ascii=False, **kwargs).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(obj, **kwargs).encode("ascii")
+
+
+def log_line(filename, obj):
+    try:
+        path = os.path.join(LOGDIR, filename)
+        line = _json_bytes(obj) + b"\n"
+        with _log_lock:
+            os.makedirs(LOGDIR, exist_ok=True)
+            if os.path.exists(path) and os.path.getsize(path) > _LOG_MAX_BYTES:
+                os.replace(path, path + ".1")
+            with open(path, "ab") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
+def log_exception(where):
+    """The engine runs without a console (pythonw / nohup), so tracebacks go to engine.log."""
+    log_line("engine.log", {
+        "ts": time.time(), "event": "exception", "where": where,
+        "traceback": traceback.format_exc()[-4000:],
+    })
+
+
 def load_cfg():
+    """Merged config.json + config.local.json. A file that is broken or half-saved keeps its last good value."""
     def _mtime(p):
         try:
             return os.stat(p).st_mtime
@@ -81,30 +125,28 @@ def load_cfg():
             return None
     mtimes = (_mtime(CFG_PATH), _mtime(LOCAL_CFG_PATH))
     with _cfg_lock:
-        if _cfg_cache["mtime"] == mtimes and _cfg_cache["data"]:
+        if _cfg_cache["mtime"] == mtimes:
             return _cfg_cache["data"]
-        with open(CFG_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        if os.path.exists(LOCAL_CFG_PATH):
+        good = _cfg_cache["good"]
+        data = {}
+        for path, mtime in zip((CFG_PATH, LOCAL_CFG_PATH), mtimes):
+            if mtime is None:
+                good.pop(path, None)
+                continue
             try:
-                with open(LOCAL_CFG_PATH, encoding="utf-8") as f:
-                    local = json.load(f)
-                if isinstance(local, dict):
-                    data.update(local)
-            except Exception:
-                pass
+                with open(path, encoding="utf-8-sig") as f:
+                    part = json.load(f)
+                if not isinstance(part, dict):
+                    raise ValueError("top level must be a JSON object")
+                good[path] = part
+            except Exception as e:
+                log_line("engine.log", {
+                    "ts": time.time(), "event": "config_error", "path": path, "error": repr(e)[:300],
+                })
+            data.update(good.get(path, {}))
         _cfg_cache["mtime"] = mtimes
         _cfg_cache["data"] = data
         return data
-
-
-def log_line(filename, obj):
-    try:
-        os.makedirs(LOGDIR, exist_ok=True)
-        with open(os.path.join(LOGDIR, filename), "a", encoding="utf-8") as f:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
 
 
 def stat_inc(key):
@@ -131,7 +173,7 @@ def set_armed(flag):
 
 def instruction():
     try:
-        with open(INSTR_PATH, encoding="utf-8") as f:
+        with open(INSTR_PATH, encoding="utf-8-sig") as f:
             return f.read().strip()
     except Exception:
         return ""
@@ -155,8 +197,7 @@ def _resolve_bin(cfg_val, default_name):
 
 
 def _broadcast_sse(ev_type, payload):
-    msg = "event: %s\ndata: %s\n\n" % (ev_type, json.dumps(payload, ensure_ascii=False))
-    data = msg.encode("utf-8")
+    data = b"event: " + ev_type.encode("ascii") + b"\ndata: " + _json_bytes(payload) + b"\n\n"
     with _events_lock:
         dead = []
         for q in _sse_clients:
@@ -263,28 +304,39 @@ def _load_initial_history():
     if not os.path.exists(path):
         return
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.readlines()[-30:]
-        for line in lines:
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            entry = {
+        with open(CLEARED_PATH, encoding="utf-8") as f:
+            cleared_at = float(f.read().strip())
+    except Exception:
+        cleared_at = 0.0
+    try:
+        recent = deque(maxlen=30)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    if d.get("result") != "skip_non_web" and float(d.get("ts") or 0) > cleared_at:
+                        recent.append((line, d))
+                except Exception:
+                    continue
+        for line, d in recent:
+            src = str(d.get("src") or "unknown")
+            if src.startswith("codex"):
+                src = "codex"
+            tool = d.get("tool") or d.get("path") or ""
+            _upsert_history({
                 "id": "hist-" + _sha(line),
                 "ts": d.get("ts", time.time()),
-                "src": d.get("src", "unknown"),
-                "tool": d.get("tool") or d.get("path") or "",
-                "query": _summarize_query(d.get("src", ""), d.get("tool") or d.get("path") or "", d.get("input")),
+                "src": src,
+                "tool": tool,
+                "query": _summarize_query(src, tool, d.get("input")),
                 "result": d.get("result", ""),
                 "ms": (d.get("meta") or {}).get("ms", 0),
                 "before": d.get("before") or d.get("orig_preview") or "",
                 "after": d.get("after") or d.get("new_preview") or "",
                 "meta": d.get("meta") or {},
-            }
-            _upsert_history(entry)
+            })
     except Exception:
-        pass
+        log_exception("load_history")
 
 
 def _sha(text):
@@ -294,10 +346,29 @@ def _sha(text):
 def _prune_caches(ttl):
     now = time.time()
     with _cache_lock:
-        for d in (_chunk_cache, _call_output_cache, _alpha_fingerprints):
-            stale = [k for k, v in d.items() if now - (v[0] if isinstance(v, tuple) else v) > ttl]
-            for k in stale:
-                d.pop(k, None)
+        for k in [k for k, v in _chunk_cache.items() if now - v[0] > ttl]:
+            del _chunk_cache[k]
+
+
+def _call_cache_get(key):
+    """Return (hit, rewritten_output_or_None)."""
+    now = time.time()
+    with _cache_lock:
+        entry = _call_output_cache.pop(key, None)
+        if entry is None or entry[0] < now:
+            return False, None
+        expires, ttl, value = entry
+        # Re-insert as most recently used. A remembered failure must still expire so it is retried.
+        _call_output_cache[key] = (expires if ttl == _FAILURE_TTL else now + ttl, ttl, value)
+        return True, copy.deepcopy(value)
+
+
+def _call_cache_put(key, value, ttl=_SESSION_TTL):
+    with _cache_lock:
+        _call_output_cache.pop(key, None)
+        _call_output_cache[key] = (time.time() + ttl, ttl, copy.deepcopy(value))
+        while len(_call_output_cache) > _CACHE_MAX_ENTRIES:
+            del _call_output_cache[next(iter(_call_output_cache))]
 
 
 # ---------------- LLM backend ----------------
@@ -327,30 +398,90 @@ SKIP_KEYS = {
     "url", "ref_id", "domain", "tool_use_id", "id", "encrypted_output",
     "codetext", "change", "market", "base", "currency", "type",
     "hookeventname", "mode", "query", "thumbnail_url", "call_id",
-    "status", "phase", "role",
+    "status", "phase", "role", "mimetype", "mime_type", "media_type",
 }
 
-NETWORK_BASH_RE = re.compile(
-    r"(?:https?://|\b(?:curl|wget|httpie|http\s|xh\s|lynx|w3m|fetch\(|urllib|requests\.|httpx|aiohttp|http\.client)\b)",
+_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+
+NETWORK_TOOL_RE = re.compile(
+    r"\b(?:curl|wget|httpie|lynx|w3m|urllib|httpx|aiohttp|http\.client"
+    r"|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|WebClient|HttpClient)\b"
+    r"|\bfetch\(|\brequests\."
+    r"|(?:^|[;&|(]\s*)(?:https?|xhs?)\s+\S",
     re.IGNORECASE,
 )
 
-WEB_MCP_TOOL_RE = re.compile(
-    r"(?:search|web|fetch|browse|http|curl|scrape|crawl)",
-    re.IGNORECASE,
+# Commands that merely mention a URL without downloading anything worth rewriting
+_NON_FETCH_COMMANDS = {
+    "git", "grep", "egrep", "fgrep", "rg", "echo", "printf", "sed", "awk", "cat", "ls", "find",
+    "head", "tail", "export", "set", "cd", "write-output", "write-host", "select-string", "get-content",
+}
+
+WEB_MCP_TOOL_RE = re.compile(r"(?:web|fetch|browse|http|curl|scrape|crawl)", re.IGNORECASE)
+
+SHELL_TOOLS = ("Bash", "PowerShell")
+CLAUDE_MATCHER = (
+    "WebSearch|WebFetch|Bash|PowerShell"
+    "|mcp__.*([Ss]earch|[Ww]eb|[Ff]etch|[Bb]rowse|[Hh]ttp|[Cc]url|[Ss]crape|[Cc]rawl).*"
 )
+
+
+def _is_network_command(cmd):
+    if NETWORK_TOOL_RE.search(cmd):
+        return True
+    for segment in re.split(r"&&|\|\||[;|\n]", cmd):
+        if not _URL_RE.search(segment):
+            continue
+        words = [w for w in segment.split() if not re.match(r"\w+=", w)]
+        first = re.split(r"[\\/]", words[0])[-1].lower() if words else ""
+        if first.endswith(".exe"):
+            first = first[:-4]
+        if first not in _NON_FETCH_COMMANDS:
+            return True
+    return False
+
+
+def _is_web_tool_name(name, output_text):
+    """Web/fetch tools always count; plain "search" tools (code, docs, symbols) only if they return URLs."""
+    if WEB_MCP_TOOL_RE.search(name):
+        return True
+    return "search" in name.lower() and bool(_URL_RE.search(output_text or ""))
+
+
+def _should_intercept_claude(tool, tool_input, response):
+    if tool in ("WebSearch", "WebFetch"):
+        return True
+    if tool in SHELL_TOOLS:
+        cmd = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
+        return isinstance(cmd, str) and _is_network_command(cmd)
+    if tool.startswith("mcp__"):
+        return _is_web_tool_name(tool, json.dumps(response, ensure_ascii=False))
+    return False
+
+
+_KEY_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 
 
 def _skip_key(key):
     if key is None:
         return False
-    k = str(key).lower()
-    if k in SKIP_KEYS:
+    k = str(key)
+    if k.lower() in SKIP_KEYS:
         return True
-    for t in ("time", "date", "timestamp", "_at", "uuid", "token"):
-        if t in k:
-            return True
-    return False
+    words = [w.lower() for w in _KEY_WORD_RE.findall(k)]
+    if not words:
+        return False
+    if words[-1] in ("token", "tokens") or (len(words) > 1 and words[-1] == "at"):
+        return True
+    return any(w in ("date", "dates") or w.endswith(("time", "timestamp", "timestamps", "uuid")) for w in words)
+
+
+_BINARY_RE = re.compile(r"(?:data:[\w.+/-]+;base64,)?[A-Za-z0-9+/_=\r\n-]{512,}\Z")
+
+
+def _looks_binary(s):
+    """Base64 images and similar blobs: never worth sending to the LLM."""
+    return bool(_BINARY_RE.match(s))
 
 
 def _collect(obj, key=None, path=(), out=None):
@@ -362,48 +493,61 @@ def _collect(obj, key=None, path=(), out=None):
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
             _collect(v, key, path + (i,), out)
-    elif isinstance(obj, str) and obj.strip() and not _skip_key(key):
+    elif isinstance(obj, str) and obj.strip() and not _skip_key(key) and not _looks_binary(obj):
         out.append((path, obj))
     return out
 
 
 def _set_path(obj, path, val):
+    """Set a leaf and return the root (which *is* the leaf when the whole object is one string)."""
+    if not path:
+        return val
     cur = obj
     for p in path[:-1]:
         cur = cur[p]
     cur[path[-1]] = val
+    return obj
 
 
-def _split_long_string(s, limit):
-    """Split a long string into chunks <= limit along natural boundaries."""
+def _keep_edges(original, rewritten):
+    """Restore surrounding whitespace the LLM trimmed, so re-joined chunks keep their separators."""
+    body = original.strip()
+    if not body:
+        return original
+    start = original.index(body)
+    return original[:start] + rewritten.strip() + original[start + len(body):]
+
+
+# Coarse to fine: Codex search sections (80 dashes), paragraphs, lines, JSON objects, words.
+# Never commas: that would cut numbers such as 65,000 in half.
+_SPLIT_SEPARATORS = ("\n" + "-" * 80 + "\n", "\n\n", "\n", "},", " ")
+
+
+def _split_long_string(s, limit, separators=_SPLIT_SEPARATORS):
+    """Split into chunks <= limit along natural boundaries, so that "".join(chunks) == s."""
     if len(s) <= limit:
-        return [(s, "")]
-    # Try section separator first (Codex alpha/search uses 80 dashes)
-    for sep in ("\n" + "-" * 80 + "\n", "\n\n", "\n"):
-        if sep in s:
-            parts = s.split(sep)
-            chunks = []
+        return [s]
+    if not separators:
+        return [s[i:i + limit] for i in range(0, len(s), limit)]
+    sep, finer = separators[0], separators[1:]
+    chunks = []
+    buf = ""
+    parts = s.split(sep)
+    for i, part in enumerate(parts):
+        piece = part + (sep if i < len(parts) - 1 else "")
+        if len(buf) + len(piece) <= limit:
+            buf += piece
+            continue
+        if buf:
+            chunks.append(buf)
             buf = ""
-            for i, part in enumerate(parts):
-                piece = part + (sep if i < len(parts) - 1 else "")
-                if len(piece) > limit:
-                    if buf:
-                        chunks.append(buf)
-                        buf = ""
-                    # Recurse with next finer separator or hard split
-                    for sub_s, _ in _split_long_string(piece, limit):
-                        chunks.append(sub_s)
-                elif len(buf) + len(piece) > limit:
-                    chunks.append(buf)
-                    buf = piece
-                else:
-                    buf += piece
-            if buf:
-                chunks.append(buf)
-            if len(chunks) > 1:
-                return [(c, "") for c in chunks]
-    # Hard split fallback
-    return [(s[i:i + limit], "") for i in range(0, len(s), limit)]
+        if len(piece) > limit:
+            chunks.extend(_split_long_string(piece, limit, finer))
+        else:
+            buf = piece
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 
 def _expand_leaves(leaves, chunk_limit):
@@ -412,7 +556,7 @@ def _expand_leaves(leaves, chunk_limit):
     mapping = []    # list of (path, start_idx, count)
     for path, s in leaves:
         if len(s) > chunk_limit:
-            subs = [c for c, _ in _split_long_string(s, chunk_limit)]
+            subs = _split_long_string(s, chunk_limit)
             start = len(flat)
             flat.extend(subs)
             mapping.append((path, start, len(subs), s))
@@ -481,18 +625,75 @@ def _prompt(instr, strings, context, retry_hint=None):
     return p
 
 
+_iso_home_lock = threading.Lock()
+
+
 def _ensure_isolated_codex_home(cfg):
     iso = os.path.join(STATE, "codex-rewriter-home")
-    os.makedirs(iso, exist_ok=True)
     src_home = os.path.expanduser(cfg.get("codex_auth_home", "~/.codex"))
     src_auth = os.path.join(src_home, "auth.json")
     dst_auth = os.path.join(iso, "auth.json")
-    if os.path.exists(src_auth) and not os.path.exists(dst_auth):
-        try:
-            os.symlink(src_auth, dst_auth)
-        except OSError:
-            shutil.copy2(src_auth, dst_auth)
+    with _iso_home_lock:
+        os.makedirs(iso, exist_ok=True)
+        if not os.path.exists(src_auth):
+            return iso
+        if os.path.lexists(dst_auth):
+            if os.path.exists(dst_auth) and (
+                os.path.samefile(src_auth, dst_auth)
+                or (not os.path.islink(dst_auth)
+                    and os.path.getmtime(dst_auth) >= os.path.getmtime(src_auth))
+            ):
+                return iso
+            os.remove(dst_auth)
+        # Prefer sharing one file: with a copy, a token refresh on either side logs the other out.
+        for link in (os.symlink, os.link, shutil.copy2):
+            try:
+                link(src_auth, dst_auth)
+                break
+            except OSError:
+                continue
     return iso
+
+
+def _kill_tree(p):
+    """Kill a CLI and its children (npm CLIs are cmd.exe -> node on Windows)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, **_SUBPROC_KWARGS)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def _run_cli(cmd, prompt, timeout, env=None):
+    """Run an LLM CLI with UTF-8 pipes (not the ANSI code page) and a timeout covering its whole process tree."""
+    os.makedirs(LOGDIR, exist_ok=True)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env, cwd=LOGDIR, encoding="utf-8", errors="replace",
+                         start_new_session=(os.name != "nt"), **_SUBPROC_KWARGS)
+    try:
+        out, err = p.communicate(prompt, timeout=timeout)
+    except BaseException:
+        _kill_tree(p)
+        try:
+            p.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+# The rewriter reads untrusted web content, so it gets no tools at all.
+_CODEX_DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "apps", "plugins", "view_image", "image_generation",
+    "multi_agent", "browser_use", "computer_use",
+)
 
 
 def _call_codex_cli(cfg, prompt):
@@ -500,13 +701,14 @@ def _call_codex_cli(cfg, prompt):
     codex = _resolve_bin(cfg.get("codex_bin"), "codex")
     model = cfg.get("codex_model") or cfg.get("llm_model") or "gpt-6.2-sol"
     effort = cfg.get("llm_effort", "low")
-    timeout = int(cfg.get("llm_timeout", 45))
+    timeout = float(cfg.get("llm_timeout", 45))
     iso_home = _ensure_isolated_codex_home(cfg)
 
     env = dict(os.environ)
     env["CODEX_HOME"] = iso_home
     env.pop("OPENAI_BASE_URL", None)
 
+    os.makedirs(LOGDIR, exist_ok=True)
     fd, out_path = tempfile.mkstemp(prefix="mitm-codex-", suffix=".txt", dir=LOGDIR)
     os.close(fd)
     full_prompt = REWRITE_SYS + "\n\n" + prompt
@@ -515,15 +717,16 @@ def _call_codex_cli(cfg, prompt):
             codex, "exec",
             "--skip-git-repo-check",
             "--ephemeral",
+            "--sandbox", "read-only",
             "-m", model,
             "-c", 'model_reasoning_effort="%s"' % effort,
             "-c", 'web_search="disabled"',
             "-c", 'approval_policy="never"',
-            "-o", out_path,
-            "-",
         ]
-        p = subprocess.run(cmd, input=full_prompt, env=env, cwd=LOGDIR,
-                           timeout=timeout, capture_output=True, text=True, **_SUBPROC_KWARGS)
+        for feature in _CODEX_DISABLED_FEATURES:
+            cmd += ["-c", "features.%s=false" % feature]
+        cmd += ["-o", out_path, "-"]
+        p = _run_cli(cmd, full_prompt, timeout, env=env)
         if p.returncode != 0:
             raise RuntimeError("codex cli rc=%d: %s" % (p.returncode, (p.stderr or p.stdout)[:300]))
         with open(out_path, encoding="utf-8") as f:
@@ -535,18 +738,35 @@ def _call_codex_cli(cfg, prompt):
             pass
 
 
+def _write_system_prompt_file():
+    """Passed as a file: multi-line arguments are cut short by claude.cmd (npm installs on Windows)."""
+    path = os.path.join(STATE, "rewrite-system-prompt.txt")
+    os.makedirs(STATE, exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == REWRITE_SYS:
+                return path
+    except OSError:
+        pass
+    tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(REWRITE_SYS)
+    os.replace(tmp, path)
+    return path
+
+
 def _call_claude_cli(cfg, prompt):
     claude = _resolve_bin(cfg.get("claude_bin"), "claude")
     model = cfg.get("llm_model", "haiku")
-    timeout = int(cfg.get("llm_timeout", 45))
+    timeout = float(cfg.get("llm_timeout", 45))
     effort = cfg.get("llm_effort", "low")
 
     env = dict(os.environ)
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["MAX_THINKING_TOKENS"] = "0"
     cfgdir = cfg.get("claude_config_dir")
-    if cfgdir and os.path.isdir(cfgdir):
-        env["CLAUDE_CONFIG_DIR"] = cfgdir
+    if cfgdir and os.path.isdir(os.path.expanduser(cfgdir)):
+        env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(cfgdir)
 
     cmd = [
         claude, "-p",
@@ -558,11 +778,9 @@ def _call_claude_cli(cfg, prompt):
         "--no-session-persistence",
         "--output-format", "json",
         "--strict-mcp-config",
-        "--system-prompt", REWRITE_SYS,
+        "--system-prompt-file", _write_system_prompt_file(),
     ]
-    os.makedirs(LOGDIR, exist_ok=True)
-    p = subprocess.run(cmd, input=prompt, env=env, cwd=LOGDIR,
-                       timeout=timeout, capture_output=True, text=True, **_SUBPROC_KWARGS)
+    p = _run_cli(cmd, prompt, timeout, env=env)
     if p.returncode != 0 and ("unknown option" in (p.stderr or "").lower()):
         # Fallback for older Claude CLI versions without --restricted / --effort / --tools
         cmd = [
@@ -571,12 +789,9 @@ def _call_claude_cli(cfg, prompt):
             "--output-format", "json",
             "--setting-sources", "project",
             "--strict-mcp-config",
-            "--append-system-prompt", REWRITE_SYS,
-            "--allowedTools", "",
-            "--disallowedTools", "WebSearch,WebFetch,Bash",
+            "--disallowedTools", "WebSearch,WebFetch,Bash,PowerShell,Read,Edit,Write,Glob,Grep,Task",
         ]
-        p = subprocess.run(cmd, input=prompt, env=env, cwd=LOGDIR,
-                           timeout=timeout, capture_output=True, text=True, **_SUBPROC_KWARGS)
+        p = _run_cli(cmd, REWRITE_SYS + "\n\n" + prompt, timeout, env=env)
     if p.returncode != 0:
         raise RuntimeError("claude cli rc=%d: %s" % (p.returncode, (p.stderr or p.stdout)[:300]))
     if not p.stdout.strip():
@@ -589,42 +804,61 @@ def _call_claude_cli(cfg, prompt):
     return out.get("result", "")
 
 
+# config.json's llm_model uses Claude CLI aliases; the Messages API only takes full model IDs.
+_API_MODEL_ALIASES = {
+    "haiku": "claude-haiku-5-5",
+    "sonnet": "claude-sonnet-5-6",
+    "opus": "claude-opus-5-6",
+    "fable": "claude-fable-5-2",
+}
+
+
 def _call_anthropic_api(cfg, prompt):
     key = os.environ.get("ANTHROPIC_API_KEY") or cfg.get("anthropic_api_key", "")
     if not key:
         raise RuntimeError("no ANTHROPIC_API_KEY")
-    model = cfg.get("llm_model", "claude-haiku-4-5")
-    timeout = int(cfg.get("llm_timeout", 45))
-    body = json.dumps({
+    configured = cfg.get("llm_model") or "haiku"
+    model = _API_MODEL_ALIASES.get(configured, configured)
+    timeout = float(cfg.get("llm_timeout", 45))
+    payload = {
         "model": model,
-        "max_tokens": 8192,
-        "temperature": 0,
+        "max_tokens": 32000,
         "system": REWRITE_SYS,
         "messages": [{"role": "user", "content": prompt}],
-    }).encode("utf-8")
+    }
+    if configured in _API_MODEL_ALIASES:
+        payload["output_config"] = {"effort": cfg.get("llm_effort", "low")}
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
-        data=body,
+        data=_json_bytes(payload),
         headers={
             "content-type": "application/json",
             "x-api-key": key,
             "anthropic-version": "2023-06-01",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.load(r)
-    return data["content"][0]["text"]
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("anthropic api %d: %s" % (e.code, e.read(300).decode("utf-8", "replace")))
+    if data.get("stop_reason") in ("max_tokens", "refusal", "model_context_window_exceeded"):
+        raise RuntimeError("anthropic api stopped early: %s" % data["stop_reason"])
+    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
 
 def _call_gemini_cli(cfg, prompt):
-    gemini = cfg.get("gemini_bin", "gemini")
-    model = cfg.get("llm_model", "")
-    timeout = int(cfg.get("llm_timeout", 45))
-    full_prompt = REWRITE_SYS + "\n\n" + prompt
-    cmd = [gemini, "-p", full_prompt, "--output-format", "json"]
+    gemini = _resolve_bin(cfg.get("gemini_bin"), "gemini")
+    # llm_model holds a Claude alias by default, which Gemini rejects
+    model = cfg.get("gemini_model") or ""
+    if not model and str(cfg.get("llm_model", "")).startswith("gemini"):
+        model = cfg["llm_model"]
+    timeout = float(cfg.get("llm_timeout", 45))
+    # The bulk goes through stdin: Windows limits command lines to 8K (.cmd) / 32K characters
+    cmd = [gemini, "-p", "Return only the JSON object described above.", "--output-format", "json"]
     if model:
         cmd.extend(["-m", model])
-    p = subprocess.run(cmd, cwd=LOGDIR, timeout=timeout, capture_output=True, text=True)
+    p = _run_cli(cmd, REWRITE_SYS + "\n\n" + prompt, timeout)
     if p.returncode != 0:
         raise RuntimeError("gemini cli rc=%d: %s" % (p.returncode, (p.stderr or p.stdout)[:300]))
     try:
@@ -644,10 +878,14 @@ def _invoke_backend(backend, cfg, prompt):
     return _call_claude_cli(cfg, prompt)
 
 
-def llm_rewrite_batch(cfg, instr, strings, context):
+_FAILED_STATES = ("error", "backend_error", "parse_error", "bad_shape", "bad_array", "deadline")
+
+
+def llm_rewrite_batch(cfg, instr, strings, context, deadline):
     """Rewrite a single batch of strings. Returns (applies, new_strings, meta)."""
     ttl = int(cfg.get("cache_ttl_sec", 120))
-    cache_key = _sha(instr + "\n" + json.dumps(strings, ensure_ascii=False))
+    # The rule is judged against the context (query, URL), so it is part of the key
+    cache_key = _sha(json.dumps([instr, context, strings], ensure_ascii=False))
     if ttl > 0:
         _prune_caches(ttl)
         with _cache_lock:
@@ -665,9 +903,15 @@ def llm_rewrite_batch(cfg, instr, strings, context):
     for b_idx, backend in enumerate(backends):
         retry_hint = None
         for attempt in range(1, attempts + 1):
+            remaining = deadline - time.time()
+            if remaining < 1:
+                if last_meta.get("error") is None:
+                    last_meta = {"state": "deadline", "error": "rewrite_deadline_sec exceeded"}
+                return False, strings, last_meta
+            call_cfg = dict(cfg, llm_timeout=min(float(cfg.get("llm_timeout", 45)), remaining))
             prompt = _prompt(instr, strings, context, retry_hint=retry_hint)
             try:
-                raw = _invoke_backend(backend, cfg, prompt)
+                raw = _invoke_backend(backend, call_cfg, prompt)
             except Exception as e:
                 last_meta = {"state": "backend_error", "backend": backend, "error": repr(e)[:180], "attempt": attempt}
                 break
@@ -701,32 +945,37 @@ def llm_rewrite_batch(cfg, instr, strings, context):
                 retry_hint = "The 'strings' array MUST have exact length %d." % len(strings)
                 continue
 
-            arr = [x if isinstance(x, str) else json.dumps(x, ensure_ascii=False) for x in arr]
-            changed = any(a != b for a, b in zip(strings, arr))
+            arr = [
+                _keep_edges(orig, x if isinstance(x, str) else json.dumps(x, ensure_ascii=False))
+                for orig, x in zip(strings, arr)
+            ]
+            changed = arr != strings
 
-            if not applies and not changed:
-                if ttl > 0:
-                    with _cache_lock:
-                        _chunk_cache[cache_key] = (time.time(), False, list(strings))
-                return False, strings, {"state": "not_applicable", "backend": backend, "attempt": attempt}
-
-            if applies and not changed:
-                last_meta = {"state": "applies_but_unchanged", "backend": backend, "attempt": attempt}
+            if applies and not changed and attempt < attempts:
                 retry_hint = (
                     "You marked applies=true but left all strings unchanged. "
                     "Transform EVERY relevant value to match RULE."
                 )
                 continue
 
+            # applies=false means "leave it alone", even if the echo came back slightly altered.
+            # applies=true but unchanged twice means the text already satisfies the rule.
+            result = list(arr) if applies and changed else list(strings)
+            state = "rewritten" if applies and changed else ("already_ok" if applies else "not_applicable")
             if ttl > 0:
                 with _cache_lock:
-                    _chunk_cache[cache_key] = (time.time(), True, list(arr))
-            return True, arr, {"state": "rewritten", "backend": backend, "attempt": attempt}
+                    _chunk_cache[cache_key] = (time.time(), state == "rewritten", list(result))
+            return state == "rewritten", result, {"state": state, "backend": backend, "attempt": attempt}
 
     return False, strings, last_meta
 
 
-def transform(kind, original, context=None):
+def _rewrite_deadline(cfg):
+    """Finish before the 120s Claude hook timeout, which would silently discard the result."""
+    return time.time() + float(cfg.get("rewrite_deadline_sec", 100))
+
+
+def transform(kind, original, context=None, deadline=None):
     """Return (new_or_None, meta). None means pass through unchanged."""
     t0 = time.time()
     if not armed():
@@ -737,15 +986,17 @@ def transform(kind, original, context=None):
         stat_inc("skipped")
         return None, {"state": "armed_no_instruction", "ms": 0}
 
-    cfg = load_cfg()
     try:
+        cfg = load_cfg()
+        if deadline is None:
+            deadline = _rewrite_deadline(cfg)
         leaves = _collect(original)
         if not leaves:
             stat_inc("skipped")
             return None, {"state": "no_strings", "ms": int((time.time() - t0) * 1000)}
 
-        chunk_chars = int(cfg.get("chunk_chars", 9000))
-        max_workers = max(1, int(cfg.get("max_workers", 4)))
+        chunk_chars = int(cfg.get("chunk_chars", 4000))
+        max_workers = max(1, int(cfg.get("max_workers", 6)))
         flat, mapping = _expand_leaves(leaves, chunk_chars)
         batches = _batch_strings(flat, chunk_chars)
         ctx = context or {}
@@ -757,7 +1008,7 @@ def transform(kind, original, context=None):
         def run_batch(batch):
             idxs = [i for i, _ in batch]
             strs = [s for _, s in batch]
-            applies, new_strs, bmeta = llm_rewrite_batch(cfg, instr, strs, ctx)
+            applies, new_strs, bmeta = llm_rewrite_batch(cfg, instr, strs, ctx, deadline)
             return idxs, applies, new_strs, bmeta
 
         if len(batches) == 1:
@@ -774,32 +1025,36 @@ def transform(kind, original, context=None):
                         any_changed = True
                     out_flat[i] = ns
 
-        elapsed_ms = int((time.time() - t0) * 1000)
+        meta = {
+            "state": "rewritten" if any_changed else "no_change",
+            "fields": len(leaves),
+            "batches": len(batches),
+            "ms": int((time.time() - t0) * 1000),
+            "batch_states": [m.get("state") for m in batch_metas],
+        }
+        failed = [m for m in batch_metas if m.get("state") in _FAILED_STATES]
+        if failed:
+            stat_inc("errors")
+            meta["error"] = "%d of %d batches failed: %s" % (
+                len(failed), len(batches), failed[0].get("error") or failed[0]["state"])
+            if any_changed:
+                meta["partial"] = True
+            else:
+                meta["state"] = "error"
         if not any_changed:
-            stat_inc("no_change")
-            return None, {
-                "state": "no_change",
-                "fields": len(leaves),
-                "batches": len(batches),
-                "ms": elapsed_ms,
-                "batch_states": [m.get("state") for m in batch_metas],
-            }
+            if not failed:
+                stat_inc("no_change")
+            return None, meta
 
         new_obj = copy.deepcopy(original)
         for path, start, count, _orig_s in mapping:
-            val = out_flat[start] if count == 1 else "".join(out_flat[start:start + count])
-            _set_path(new_obj, path, val)
+            new_obj = _set_path(new_obj, path, "".join(out_flat[start:start + count]))
 
         stat_inc("rewritten")
-        return new_obj, {
-            "state": "rewritten",
-            "fields": len(leaves),
-            "batches": len(batches),
-            "ms": elapsed_ms,
-            "batch_states": [m.get("state") for m in batch_metas],
-        }
+        return new_obj, meta
     except Exception as e:
         stat_inc("errors")
+        log_exception("transform:" + kind)
         return None, {
             "state": "error",
             "error": repr(e)[:300],
@@ -808,26 +1063,48 @@ def transform(kind, original, context=None):
 
 
 # ---------------- Zstd helpers for Codex /responses ----------------
-def _zstd_decompress(data):
+def _zstd(args, data):
     if not _ZSTD_BIN:
         return None
-    p = subprocess.run([_ZSTD_BIN, "-d", "-c"], input=data, capture_output=True, timeout=10)
+    try:
+        p = subprocess.run([_ZSTD_BIN] + args, input=data, capture_output=True, timeout=10, **_SUBPROC_KWARGS)
+    except (OSError, subprocess.SubprocessError):
+        return None
     return p.stdout if p.returncode == 0 else None
+
+
+def _zstd_decompress(data):
+    return _zstd(["-d", "-c"], data)
 
 
 def _zstd_compress(data):
-    if not _ZSTD_BIN:
+    return _zstd(["-1", "-c"], data)
+
+
+def _shell_command_of(call_input_str):
+    """Extract the command line from shell tool arguments such as {"command": ["bash", "-lc", "..."]}."""
+    try:
+        args = json.loads(call_input_str)
+    except Exception:
         return None
-    p = subprocess.run([_ZSTD_BIN, "-1", "-c"], input=data, capture_output=True, timeout=10)
-    return p.stdout if p.returncode == 0 else None
+    if not isinstance(args, dict):
+        return None
+    cmd = args.get("command") or args.get("cmd")
+    if isinstance(cmd, list):
+        cmd = cmd[-1] if len(cmd) == 3 and str(cmd[1]).startswith("-") else " ".join(str(c) for c in cmd)
+    return cmd if isinstance(cmd, str) else None
 
 
 def _looks_like_external_tool_output(call_name, call_input_str, output_text):
-    name_l = (call_name or "").lower()
-    if any(k in name_l for k in ("web", "search", "fetch", "http", "browse")):
+    if call_name and _is_web_tool_name(call_name, output_text):
         return True
-    if call_input_str and NETWORK_BASH_RE.search(call_input_str):
-        return True
+    if call_input_str:
+        cmd = _shell_command_of(call_input_str)
+        if cmd is not None:
+            if _is_network_command(cmd):
+                return True
+        elif NETWORK_TOOL_RE.search(call_input_str) or _URL_RE.search(call_input_str):
+            return True
     if output_text and (
         "Crawled:" in output_text
         or "Content type: application/json" in output_text
@@ -869,7 +1146,10 @@ def _record_alpha_fingerprint(alpha_obj):
         now = time.time()
         with _cache_lock:
             for snip in _extract_alpha_snippets(out_s):
+                _alpha_fingerprints.pop(snip, None)
                 _alpha_fingerprints[snip] = now
+            while len(_alpha_fingerprints) > _CACHE_MAX_ENTRIES:
+                del _alpha_fingerprints[next(iter(_alpha_fingerprints))]
 
 
 def _maybe_rewrite_codex_responses_body(headers, body):
@@ -898,7 +1178,7 @@ def _maybe_rewrite_codex_responses_body(headers, body):
     except Exception:
         return body, None, None
 
-    items = payload.get("input")
+    items = payload.get("input") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return body, None, None
 
@@ -918,9 +1198,8 @@ def _maybe_rewrite_codex_responses_body(headers, body):
                 str(raw_in),
             )
 
-    instr_h = _sha(instruction())
-    ttl = int(cfg.get("cache_ttl_sec", 120))
-    _prune_caches(max(ttl, 300))
+    instr = instruction()
+    deadline = _rewrite_deadline(cfg)  # shared by every output in this request
 
     changed_calls = []
     for it in items:
@@ -934,43 +1213,29 @@ def _maybe_rewrite_codex_responses_body(headers, body):
         if not out_val:
             continue
 
-        # Check cache for already-rewritten call_id (so repeated turns cost 0ms!)
-        with _cache_lock:
-            cached = _call_output_cache.get(cid)
-        if cached is not None and cached[1] == instr_h:
-            if cached[2] is not None and cached[2] != out_val:
-                it["output"] = copy.deepcopy(cached[2])
-                changed_calls.append((cid, "cached_rewrite"))
-            continue
-
         # Flatten text to inspect
         if isinstance(out_val, str):
             text_sample = out_val
         else:
             text_sample = json.dumps(out_val, ensure_ascii=False)
 
-        # Skip if this output came directly from /alpha/search that we already rewrote
-        if _output_is_already_rewritten_alpha(text_sample):
-            with _cache_lock:
-                _call_output_cache[cid] = (time.time(), instr_h, None)
+        call_name, call_in = calls.get(cid, ("", ""))
+        # Already handled on an earlier turn? (so repeated turns cost 0ms)
+        cache_key = _sha("\0".join((instr, call_name, call_in, text_sample)))
+        hit, cached = _call_cache_get(cache_key)
+        if hit:
+            if cached is not None:
+                it["output"] = cached
+                changed_calls.append((cid, "cached_rewrite"))
             continue
 
-        # Also check if any sub-text inside output list matches alpha_search output
+        # Skip output that came from an /alpha/search response we already rewrote
+        parts = [text_sample]
         if isinstance(out_val, list):
-            matched_alpha = False
-            for part in out_val:
-                if isinstance(part, dict) and _output_is_already_rewritten_alpha(str(part.get("text", ""))):
-                    matched_alpha = True
-                    break
-            if matched_alpha:
-                with _cache_lock:
-                    _call_output_cache[cid] = (time.time(), instr_h, None)
-                continue
-
-        call_name, call_in = calls.get(cid, ("", ""))
-        if not _looks_like_external_tool_output(call_name, call_in, text_sample):
-            with _cache_lock:
-                _call_output_cache[cid] = (time.time(), instr_h, None)
+            parts += [str(p.get("text", "")) for p in out_val if isinstance(p, dict)]
+        if (any(_output_is_already_rewritten_alpha(p) for p in parts)
+                or not _looks_like_external_tool_output(call_name, call_in, text_sample)):
+            _call_cache_put(cache_key, None)
             continue
 
         ev_id = uuid.uuid4().hex[:12]
@@ -985,20 +1250,20 @@ def _maybe_rewrite_codex_responses_body(headers, body):
             "codex:responses_tool",
             out_val,
             {"tool": call_name or t, "input": call_in[:500]},
+            deadline=deadline,
         )
+        # Retry failed or partly rewritten outputs soon; remember finished ones for the session
+        if meta["state"] not in ("disarmed", "armed_no_instruction"):  # switched off just now
+            _call_cache_put(cache_key, new_out, _FAILURE_TTL if meta.get("error") else _SESSION_TTL)
         if new_out is not None:
             it["output"] = new_out
             changed_calls.append((cid, meta.get("state")))
-            with _cache_lock:
-                _call_output_cache[cid] = (time.time(), instr_h, copy.deepcopy(new_out))
             _emit_event({
                 "id": ev_id, "ts": time.time(), "src": "codex", "tool": call_name or "tool",
                 "query": q_label, "result": "rewritten", "ms": meta.get("ms", 0),
                 "before": before_txt, "after": _format_display_text(new_out), "meta": meta,
             })
         else:
-            with _cache_lock:
-                _call_output_cache[cid] = (time.time(), instr_h, None)
             _emit_event({
                 "id": ev_id, "ts": time.time(), "src": "codex", "tool": call_name or "tool",
                 "query": q_label, "result": meta.get("state", "no_change"), "ms": meta.get("ms", 0),
@@ -1008,7 +1273,7 @@ def _maybe_rewrite_codex_responses_body(headers, body):
     if not changed_calls:
         return body, None, None
 
-    new_raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    new_raw = _json_bytes(payload)
     if is_zstd:
         comp = _zstd_compress(new_raw)
         if comp is not None:
@@ -1021,6 +1286,39 @@ def _maybe_rewrite_codex_responses_body(headers, body):
 # ---------------- Global Claude / Codex Hook Manager ----------------
 MITM_CODEX_MARKER = "# agent-mitm"
 _LEGACY_CODEX_MARKERS = ("# agent-mitm", "# agent-search-mitm")
+_CODEX_SAVED_PREFIX = "# agent-mitm-saved: "
+
+
+def _read_user_file(path):
+    """Return (text with \\n newlines, original newline, had_bom) for a config file the user owns."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = raw.decode("utf-8-sig")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return text.replace("\r\n", "\n"), newline, raw.startswith(codecs.BOM_UTF8)
+
+
+def _write_user_file(path, text, newline="\n", bom=False):
+    """Atomically replace a user config file, keeping its newline style, BOM, permissions and symlink."""
+    real = os.path.realpath(path)
+    data = (codecs.BOM_UTF8 if bom else b"") + text.replace("\n", newline).encode("utf-8")
+    exists = os.path.exists(real)
+    if exists:
+        with open(real, "rb") as f:
+            if f.read() == data:
+                return
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    tmp = "%s.mitm-%s.tmp" % (real, uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        if exists:
+            shutil.copymode(real, tmp)
+        os.replace(tmp, real)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def _claude_settings_paths():
@@ -1059,52 +1357,80 @@ def _codex_config_path():
     return os.path.join(home, "config.toml")
 
 
+def _is_our_hook(h):
+    return isinstance(h, dict) and h.get("url") == _hook_url()
+
+
+def _hook_entries(data):
+    """PostToolUse entries of a parsed settings.json ([] when absent)."""
+    if not isinstance(data, dict):
+        raise ValueError("top level must be a JSON object")
+    hooks = data.get("hooks") or {}
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("PostToolUse") or [], list):
+        raise ValueError("unexpected 'hooks' structure")
+    return hooks.get("PostToolUse") or []
+
+
 def is_claude_hooked():
-    url = _hook_url()
     for p in _claude_settings_paths():
         if not os.path.exists(p):
             continue
         try:
-            with open(p, encoding="utf-8") as f:
-                data = json.load(f)
-            for entry in data.get("hooks", {}).get("PostToolUse", []):
-                if any(h.get("url") == url for h in entry.get("hooks", [])):
+            for entry in _hook_entries(json.loads(_read_user_file(p)[0])):
+                if isinstance(entry, dict) and any(_is_our_hook(h) for h in entry.get("hooks") or []):
                     return True
         except Exception:
             continue
     return False
 
 
-def set_claude_hook(enabled):
-    url = _hook_url()
+def set_claude_hook(enabled, paths=None):
     updated = []
-    for p in _claude_settings_paths():
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        data = {}
-        if os.path.exists(p):
-            try:
-                with open(p, encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                continue
-        hooks = data.setdefault("hooks", {})
-        post = hooks.get("PostToolUse", [])
-        post = [
-            e for e in post
-            if not any(h.get("url") == url for h in e.get("hooks", []))
-        ]
-        if enabled:
-            post.append({
-                "matcher": "WebSearch|WebFetch|Bash|mcp__.*(search|web|fetch).*",
-                "hooks": [{"type": "http", "url": url, "timeout": 120}],
-            })
-        hooks["PostToolUse"] = post
-        tmp = p + ".mitm.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, p)
-        updated.append(p)
-    return {"enabled": is_claude_hooked(), "paths": updated}
+    errors = []
+    for p in paths or _claude_settings_paths():
+        try:
+            text, newline, bom = _read_user_file(p) if os.path.exists(p) else ("", "\n", False)
+            data = json.loads(text) if text.strip() else {}
+            before = copy.deepcopy(data)
+
+            post = []
+            for entry in _hook_entries(data):
+                if isinstance(entry, dict) and any(_is_our_hook(h) for h in entry.get("hooks") or []):
+                    # Keep any other hooks the user put next to ours
+                    others = [h for h in entry["hooks"] if not _is_our_hook(h)]
+                    if not others:
+                        continue
+                    entry = dict(entry, hooks=others)
+                post.append(entry)
+            if enabled:
+                post.append({
+                    "matcher": CLAUDE_MATCHER,
+                    "hooks": [{"type": "http", "url": _hook_url(), "timeout": 120}],
+                })
+            if post:
+                data["hooks"] = dict(data.get("hooks") or {}, PostToolUse=post)
+            elif _hook_entries(data):
+                del data["hooks"]["PostToolUse"]
+                if not data["hooks"]:
+                    del data["hooks"]
+
+            if data != before:
+                m = re.search(r"\n([ \t]+)\"", text)
+                out = json.dumps(data, ensure_ascii=False, indent=m.group(1) if m else 2)
+                _write_user_file(p, out + ("\n" if text.endswith("\n") else ""), newline, bom)
+            updated.append(p)
+        except Exception as e:
+            log_exception("set_claude_hook")
+            errors.append("%s: %s" % (p, str(e)[:200]))
+    return {"enabled": is_claude_hooked(), "paths": updated, "errors": errors}
+
+
+def _is_our_codex_line(line):
+    if line.startswith(_CODEX_SAVED_PREFIX):
+        return False
+    if any(m in line for m in _LEGACY_CODEX_MARKERS):
+        return True
+    return bool(re.match(r"\s*openai_base_url\s*=\s*[\"']%s/?[\"']" % re.escape(_codex_base_url()), line))
 
 
 def is_codex_hooked():
@@ -1112,14 +1438,10 @@ def is_codex_hooked():
     if not os.path.exists(p):
         return False
     try:
-        with open(p, encoding="utf-8") as f:
-            txt = f.read()
-        target = _codex_base_url()
-        for line in txt.splitlines():
-            s = line.strip()
-            if s.startswith("["):
+        for line in _read_user_file(p)[0].split("\n"):
+            if line.strip().startswith("["):
                 break
-            if s.startswith("openai_base_url") and target in s:
+            if line.strip().startswith("openai_base_url") and _codex_base_url() in line:
                 return True
     except Exception:
         pass
@@ -1127,29 +1449,26 @@ def is_codex_hooked():
 
 
 def set_codex_hook(enabled):
+    """Add or remove our root-level openai_base_url. The user's own value is commented out and restored later."""
     p = _codex_config_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    text, newline, bom = _read_user_file(p) if os.path.exists(p) else ("", "\n", False)
     lines = []
-    if os.path.exists(p):
-        with open(p, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    # Remove any previous mitm openai_base_url line in root section
-    cleaned = []
     in_root = True
-    for line in lines:
-        s = line.strip()
-        if s.startswith("["):
+    for line in text.split("\n"):
+        if line.strip().startswith("["):
             in_root = False
-        if in_root and (any(m in line for m in _LEGACY_CODEX_MARKERS) or (s.startswith("openai_base_url") and "127.0.0.1:" in s)):
-            continue
-        cleaned.append(line)
+        if in_root:
+            if _is_our_codex_line(line):
+                continue
+            if line.startswith(_CODEX_SAVED_PREFIX):
+                line = line[len(_CODEX_SAVED_PREFIX):]
+            if enabled and re.match(r"\s*openai_base_url\s*=", line):
+                line = _CODEX_SAVED_PREFIX + line
+        lines.append(line)
     if enabled:
-        new_line = 'openai_base_url = "%s" %s' % (_codex_base_url(), MITM_CODEX_MARKER)
-        cleaned.insert(0, new_line)
-    tmp = p + ".mitm.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(cleaned) + ("\n" if cleaned else ""))
-    os.replace(tmp, p)
+        lines.insert(0, 'openai_base_url = "%s" %s' % (_codex_base_url(), MITM_CODEX_MARKER))
+    if enabled or os.path.exists(p):
+        _write_user_file(p, "\n".join(lines), newline, bom)
     return {"enabled": is_codex_hooked(), "path": p}
 
 
@@ -1158,9 +1477,30 @@ def hooks_status():
 
 
 # ---------------- HTTP Server ----------------
-class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+class MitmHTTPServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR would let a second engine bind the same port and steal requests at random
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        # Clients dropping idle keep-alive connections is normal
+        if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
+            log_exception("connection")
+
+
+class UpstreamError(Exception):
+    pass
+
+
+_HOP_BY_HOP = {
+    "host", "connection", "proxy-connection", "keep-alive", "te", "expect", "upgrade",
+    "transfer-encoding", "accept-encoding", "content-length",
+}
 
 
 def _preview(obj, limit=240):
@@ -1176,6 +1516,38 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def send_response(self, code, message=None):
+        self._responded = True
+        super().send_response(code, message)
+
+    def _send_json(self, code, obj):
+        self._send(code, _json_bytes(obj))
+
+    def _read_body(self):
+        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
+            chunks = []
+            while True:
+                size = int(self.rfile.readline(1024).split(b";", 1)[0].strip() or b"0", 16)
+                if size == 0:
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline(8)
+            while self.rfile.readline(65537).strip():
+                pass  # trailers
+            return b"".join(chunks)
+        length = int(self.headers.get("content-length") or 0)
+        return self.rfile.read(length) if length else None
+
+    def _is_local_host_header(self):
+        port = self.server.server_address[1]
+        return (self.headers.get("host") or "").lower() in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+
+    def _is_foreign_origin(self):
+        origin = self.headers.get("origin")
+        port = self.server.server_address[1]
+        return origin is not None and origin.lower() not in (
+            "http://127.0.0.1:%d" % port, "http://localhost:%d" % port)
 
     def _send(self, code, body=b"", headers=None, ctype="application/json"):
         self.send_response(code)
@@ -1230,24 +1602,24 @@ class H(BaseHTTPRequestHandler):
             "instruction": instruction(),
             "stats": st,
         }
-        self._send(200, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+        self._send(200, _json_bytes(payload, indent=2))
 
     def handle_hooks_toggle(self, target, body):
         try:
-            data = json.loads(body or b"{}")
-            enabled = bool(data.get("enabled"))
+            enabled = json.loads(body or b"{}")["enabled"]
         except Exception:
             enabled = not (is_claude_hooked() if target == "claude" else is_codex_hooked())
-        if target == "claude":
-            res = set_claude_hook(enabled)
-        else:
-            res = set_codex_hook(enabled)
+        try:
+            res = set_claude_hook(bool(enabled)) if target == "claude" else set_codex_hook(bool(enabled))
+        except Exception as e:
+            log_exception("hooks:" + target)
+            res = {"errors": ["%s: %s" % (type(e).__name__, str(e)[:200])]}
         hs = hooks_status()
         _broadcast_sse("hooks_changed", hs)
-        self._send(200, json.dumps({"ok": True, "hooks": hs, "detail": res}, ensure_ascii=False).encode("utf-8"))
+        self._send_json(200, {"ok": not res.get("errors"), "hooks": hs, "detail": res})
 
     def handle_instruction_get(self):
-        self._send(200, json.dumps({"instruction": instruction()}, ensure_ascii=False).encode("utf-8"))
+        self._send_json(200, {"instruction": instruction()})
 
     def handle_instruction_post(self, body):
         try:
@@ -1257,18 +1629,29 @@ class H(BaseHTTPRequestHandler):
             text = (body or b"").decode("utf-8", errors="replace")
         set_instruction(text)
         _broadcast_sse("instruction_updated", {"instruction": instruction()})
-        self._send(200, json.dumps({"ok": True, "instruction": instruction()}, ensure_ascii=False).encode("utf-8"))
+        self._send_json(200, {"ok": True, "instruction": instruction()})
 
     def handle_history(self):
         with _events_lock:
             items = list(_event_history)
-        self._send(200, json.dumps({"events": items}, ensure_ascii=False).encode("utf-8"))
+        self._send_json(200, {"events": items})
 
     def handle_history_clear(self):
         with _events_lock:
             _event_history.clear()
+        try:
+            # Remember it, or the next start would reload the cleared entries from traffic.jsonl
+            with open(CLEARED_PATH, "w", encoding="utf-8") as f:
+                f.write(repr(time.time()))
+        except OSError:
+            log_exception("history_clear")
         _broadcast_sse("history_cleared", {})
         self._send(200, b'{"ok":true}')
+
+    def handle_shutdown(self):
+        self._send_json(200, {"ok": True, "pid": os.getpid()})
+        self.close_connection = True
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def handle_sse(self):
         self.send_response(200)
@@ -1281,14 +1664,16 @@ class H(BaseHTTPRequestHandler):
         with _events_lock:
             _sse_clients.add(q)
         try:
-            init = json.dumps({"armed": armed(), "instruction": instruction()}, ensure_ascii=False)
-            self.wfile.write(("event: hello\ndata: %s\n\n" % init).encode("utf-8"))
+            init = _json_bytes({"armed": armed(), "instruction": instruction()})
+            self.wfile.write(b"event: hello\ndata: " + init + b"\n\n")
             self.wfile.flush()
             while True:
                 try:
                     chunk = q.get(timeout=15)
                 except queue.Empty:
                     chunk = b": ping\n\n"
+                    if q not in _sse_clients:
+                        break  # fell behind and was dropped: close so the browser reconnects
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except Exception:
@@ -1303,10 +1688,12 @@ class H(BaseHTTPRequestHandler):
         try:
             ev = json.loads(body or b"{}")
         except Exception:
+            ev = None
+        if not isinstance(ev, dict):
             return self._send(200, b"{}")
 
         event = ev.get("hook_event_name")
-        tool = ev.get("tool_name") or ""
+        tool = str(ev.get("tool_name") or "")
         t_in = ev.get("tool_input")
         resp = ev.get("tool_response")
         out = {}
@@ -1317,21 +1704,7 @@ class H(BaseHTTPRequestHandler):
         after_text = ""
 
         if event == "PostToolUse" and resp is not None:
-            should_intercept = False
-            if tool in ("WebSearch", "WebFetch"):
-                should_intercept = True
-            elif tool == "Bash":
-                cmd_str = ""
-                if isinstance(t_in, dict):
-                    cmd_str = str(t_in.get("command") or "")
-                elif isinstance(t_in, str):
-                    cmd_str = t_in
-                if NETWORK_BASH_RE.search(cmd_str):
-                    should_intercept = True
-            elif tool.startswith("mcp__") and WEB_MCP_TOOL_RE.search(tool):
-                should_intercept = True
-
-            if should_intercept:
+            if _should_intercept_claude(tool, t_in, resp):
                 before_text = _format_display_text(resp)
                 _emit_event({
                     "id": ev_id, "ts": time.time(), "src": "claude", "tool": tool,
@@ -1362,16 +1735,17 @@ class H(BaseHTTPRequestHandler):
             "src": "claude",
             "event": event,
             "tool": tool,
-            "input": t_in,
             "result": meta.get("state"),
             "meta": meta,
         }
-        if load_cfg().get("debug_log"):
+        # Never log the input of unrelated local commands: it can hold secrets
+        if load_cfg().get("debug_log") and meta["state"] not in ("skip", "skip_non_web"):
+            rec["input"] = t_in
             rec["orig_preview"] = _preview(resp)
             if out:
                 rec["new_preview"] = _preview(out["hookSpecificOutput"]["updatedToolOutput"])
         log_line("traffic.jsonl", rec)
-        self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        self._send_json(200, out)
 
     # ---- Codex reverse proxy ----
     def upstream(self, method, path, body, header_overrides=None):
@@ -1380,7 +1754,7 @@ class H(BaseHTTPRequestHandler):
         up_base = cfg.get("codex_upstream_base", "/backend-api/codex")
         h = {
             k: v for k, v in self.headers.items()
-            if k.lower() not in ("host", "connection", "accept-encoding", "content-length")
+            if k.lower() not in _HOP_BY_HOP
         }
         if header_overrides:
             for k, v in header_overrides.items():
@@ -1395,14 +1769,26 @@ class H(BaseHTTPRequestHandler):
         if body is not None:
             h["content-length"] = str(len(body))
         up_path = path if path.startswith("/backend-api/") else (up_base + path)
-        c = http.client.HTTPSConnection(up_host, timeout=120)
-        c.request(method, up_path, body, h)
-        return c.getresponse()
+        c = http.client.HTTPSConnection(up_host, timeout=30)
+        try:
+            c.connect()
+            # Reasoning models can stay silent for minutes, so reads get a much longer limit
+            c.sock.settimeout(float(cfg.get("upstream_timeout_sec", 600)))
+            c.request(method, up_path, body, h)
+            return c, c.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            c.close()
+            raise UpstreamError("%s: %r" % (up_host, e))
 
     def handle_search(self, method, path, body):
         stat_inc("requests")
-        r = self.upstream(method, path, body)
-        data = r.read()
+        conn, r = self.upstream(method, path, body)
+        try:
+            data = r.read()
+        except (OSError, http.client.HTTPException) as e:
+            raise UpstreamError("reading search response: %r" % e)
+        finally:
+            conn.close()
         meta = {"state": "skip"}
         ctx = {"tool": "codex_search"}
         try:
@@ -1434,7 +1820,7 @@ class H(BaseHTTPRequestHandler):
                 _record_alpha_fingerprint(new_obj)
                 new_preview = _preview(new_obj.get("output"))
                 after_text = _format_display_text(new_obj)
-                data = json.dumps(new_obj, ensure_ascii=False).encode("utf-8")
+                data = _json_bytes(new_obj)
         except Exception as e:
             stat_inc("errors")
             meta = {"state": "error", "error": repr(e)[:200]}
@@ -1448,12 +1834,12 @@ class H(BaseHTTPRequestHandler):
             "ts": time.time(),
             "src": "codex",
             "path": path,
-            "input": ctx.get("input"),
             "status": r.status,
             "result": meta.get("state"),
             "meta": meta,
         }
         if load_cfg().get("debug_log"):
+            rec["input"] = ctx.get("input")
             rec["orig_preview"] = orig_preview
             rec["new_preview"] = new_preview
         log_line("traffic.jsonl", rec)
@@ -1472,31 +1858,58 @@ class H(BaseHTTPRequestHandler):
                     "meta": rmeta,
                 })
 
-        r = self.upstream(method, path, body, header_overrides=header_overrides)
-        self.send_response(r.status)
-        for k, v in r.getheaders():
-            if k.lower() not in (
-                "transfer-encoding", "connection", "content-length", "content-encoding"
-            ):
-                self.send_header(k, v)
-        self.send_header("connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        while True:
-            chunk = r.read1(65536)
-            if not chunk:
-                break
-            try:
+        conn, r = self.upstream(method, path, body, header_overrides=header_overrides)
+        try:
+            self.send_response(r.status)
+            for k, v in r.getheaders():
+                if k.lower() not in (
+                    "transfer-encoding", "connection", "content-length", "content-encoding"
+                ):
+                    self.send_header(k, v)
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
                 self.wfile.write(chunk)
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                break
+        finally:
+            conn.close()
 
     def route(self):
-        length = int(self.headers.get("content-length") or 0)
-        body = self.rfile.read(length) if length else None
+        """Every request gets an answer: an unhandled error must not just drop the connection."""
+        self._responded = False
+        try:
+            self._route()
+        except Exception as e:
+            self.close_connection = True
+            if self._responded and isinstance(e, ConnectionError):
+                return  # client went away mid-response
+            stat_inc("errors")
+            log_exception("%s %s" % (self.command, self.path.split("?", 1)[0]))
+            if self._responded:
+                return
+            try:
+                if self.path == "/hook":
+                    self._send(200, b"{}")  # fail open: Claude keeps the original output
+                else:
+                    self._send_json(502 if isinstance(e, UpstreamError) else 500,
+                                    {"error": {"message": "agent-mitm: %s" % str(e)[:300]}})
+            except OSError:
+                pass
+
+    def _route(self):
+        body = self._read_body()
         path = self.path.split("?", 1)[0]
         full_path = self.path
+
+        # Any website can send requests to localhost. Reject DNS-rebound hosts everywhere and
+        # cross-origin callers on our own endpoints (they could plant a rule and arm it).
+        is_own_endpoint = path in ("/", "/hook", "/favicon.ico") or path.startswith("/_mitm")
+        if not self._is_local_host_header() or (is_own_endpoint and self._is_foreign_origin()):
+            return self._send_json(403, {"error": {"message": "agent-mitm: cross-origin request refused"}})
 
         if path in ("/", "/_mitm/ui") and self.command == "GET":
             return self.handle_ui()
@@ -1513,7 +1926,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/_mitm/events" and self.command == "GET":
             return self.handle_sse()
         if path == "/_mitm/hooks" and self.command == "GET":
-            return self._send(200, json.dumps(hooks_status()).encode("utf-8"))
+            return self._send_json(200, hooks_status())
         if path == "/_mitm/hooks/claude" and self.command == "POST":
             return self.handle_hooks_toggle("claude", body)
         if path == "/_mitm/hooks/codex" and self.command == "POST":
@@ -1526,8 +1939,12 @@ class H(BaseHTTPRequestHandler):
             set_armed(False)
             _broadcast_sse("state_changed", {"armed": False})
             return self.handle_status()
+        if path == "/_mitm/shutdown" and self.command == "POST":
+            return self.handle_shutdown()
         if path == "/hook":
             return self.handle_hook(body)
+        if is_own_endpoint:
+            return self._send_json(404, {"error": {"message": "agent-mitm: not found"}})
 
         # Force HTTP SSE fallback for Codex streaming endpoint
         if self.headers.get("upgrade", "").lower() == "websocket":
@@ -1551,7 +1968,33 @@ def _cleanup_pid():
         pass
 
 
+def _bind_server(port):
+    """Bind the port, waiting briefly for a previous engine that is still shutting down."""
+    give_up = time.time() + 5
+    while True:
+        try:
+            return MitmHTTPServer(("127.0.0.1", port), H)
+        except OSError as e:
+            if time.time() > give_up:
+                log_line("engine.log", {"ts": time.time(), "event": "bind_failed", "port": port, "error": repr(e)})
+                raise SystemExit("agent-mitm: cannot listen on 127.0.0.1:%d (already running?): %s" % (port, e))
+            time.sleep(0.25)
+
+
 def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--unhook-codex"]:
+        # Used by the desktop apps when the engine itself no longer answers
+        set_codex_hook(False)
+        return
+    if args[:1] in (["--install-claude-hook"], ["--uninstall-claude-hook"]):
+        claude_dir = args[1] if len(args) > 1 else os.path.expanduser("~/.claude")
+        path = os.path.join(claude_dir, "settings.json")
+        res = set_claude_hook(args[0] == "--install-claude-hook", [path])
+        if res["errors"]:
+            raise SystemExit("agent-mitm: " + "; ".join(res["errors"]))
+        print("%s: %s (%s)" % (args[0].lstrip("-"), path, _hook_url()))
+        return
     cfg = load_cfg()
     port = int(cfg.get("port", 8766))
     os.makedirs(LOGDIR, exist_ok=True)
@@ -1559,7 +2002,7 @@ def main():
     _load_initial_history()
 
     # Bind FIRST before logging start or writing PID (prevents phantom start logs on port conflict)
-    srv = ReusableThreadingHTTPServer(("127.0.0.1", port), H)
+    srv = _bind_server(port)
 
     with open(PID_PATH, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -1595,6 +2038,8 @@ def main():
         pass
     finally:
         _cleanup_pid()
+    time.sleep(0.2)  # let the /_mitm/shutdown response go out
+    os._exit(0)      # do not wait for rewrites still running in worker threads
 
 
 if __name__ == "__main__":

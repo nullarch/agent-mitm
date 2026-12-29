@@ -2,7 +2,7 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "WebSearch|WebFetch|Bash|mcp__.*(search|web|fetch).*",
+        "matcher": "WebSearch|WebFetch|Bash|PowerShell|mcp__.*([Ss]earch|[Ww]eb|[Ff]etch|[Bb]rowse|[Hh]ttp|[Cc]url|[Ss]crape|[Cc]rawl).*",
         "hooks": [
           {
             "type": "http",
