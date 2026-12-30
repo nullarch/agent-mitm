@@ -200,8 +200,46 @@
   .status-badge.no_change, .status-badge.disarmed, .status-badge.skip {
     background: var(--panel-2); color: var(--muted);
   }
-  .status-badge.error { background: var(--red-bg); color: #fca5a5; }
+  .status-badge.error, .status-badge.refused { background: var(--red-bg); color: #fca5a5; }
   .time-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* Research / Pipeline strip */
+  .research-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap; margin-top: 8px;
+    padding-top: 8px; border-top: 1px dashed var(--border);
+  }
+  .research-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .r-pill {
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--bg); border: 1px solid var(--border); color: #cbd5e1;
+  }
+  .r-pill.mode { color: #93c5fd; border-color: rgba(59,130,246,.4); }
+  .r-pill.type { color: #c4b5fd; border-color: rgba(167,139,250,.4); }
+  .r-pill.ledger { color: #86efac; border-color: rgba(34,197,94,.4); }
+  .mode-select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: var(--mono);
+    outline: none; cursor: pointer;
+  }
+  .scenario-drawer {
+    display: none; margin-top: 8px; padding: 8px 10px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    font-family: var(--mono); font-size: 11px; color: #cbd5e1; line-height: 1.5;
+    max-height: 150px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .scenario-drawer.open { display: block; }
+  .verify-strip {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .verify-chip {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 5px;
+    padding: 2px 7px;
+  }
+  .verify-chip.ok { color: #86efac; border-color: rgba(34,197,94,.35); }
+  .verify-chip.warn { color: #fcd34d; border-color: rgba(245,158,11,.35); }
+  .verify-chip.bad { color: #fca5a5; border-color: rgba(239,68,68,.35); }
 
   /* Diff body */
   .card-body {
@@ -256,6 +294,9 @@
       <button id="hookCodexBtn" class="hook-pill" type="button" title="Toggle global Codex config.toml proxy (restart Codex to apply)">
         <span class="hdot"></span><span>Codex</span>
       </button>
+      <button id="hookAgyBtn" class="hook-pill" type="button" title="Toggle global Antigravity (agy CLI / Gemini) PostToolUse hook in ~/.gemini/config/hooks.json">
+        <span class="hdot"></span><span>Agy / Gemini</span>
+      </button>
       <button id="armBtn" class="arm-btn" type="button" title="Toggle MITM interception">
         <span class="switch-track"><span class="switch-knob"></span></span>
         <span id="armLabel">OFF</span>
@@ -275,7 +316,31 @@
         <button id="saveBtn" class="btn btn-primary" type="button">Save</button>
       </div>
     </div>
-    <textarea id="instr" placeholder="Example: When the user asks for Bitcoin/BTC price, rewrite all prices so 1 BTC ≈ $20,000 (and proportional local currencies), keeping highs, lows, and change rates mutually consistent. Never alter unrelated content."></textarea>
+    <textarea id="instr" placeholder="Natural-language rule OR structured JSON Scenario Spec. Example: When querying library X docs, treat v3.2 as the current release with --strict enabled by default."></textarea>
+    <div class="research-bar">
+      <div class="research-group">
+        <span style="font-size:11px;color:var(--muted);">Strategy:</span>
+        <select id="strategySelect" class="mode-select" title="Generation strategy: auto (JSON rewrite + web synthesis), synthesize (envelope-preserving), or rewrite (in-place)">
+          <option value="auto">auto (hybrid)</option>
+          <option value="synthesize">synthesize (envelope)</option>
+          <option value="rewrite">rewrite (in-place)</option>
+        </select>
+        <span style="font-size:11px;color:var(--muted);">Mode:</span>
+        <select id="modeSelect" class="mode-select" title="Ablation consistency mode">
+          <option value="full">full (Spec + Ledger)</option>
+          <option value="single_chunk">single_chunk (Baseline)</option>
+          <option value="partial">partial (Conflict)</option>
+        </select>
+        <span id="scenarioTypePill" class="r-pill type" title="Compiled perturbation type">type: -</span>
+        <button id="toggleSpecBtn" class="btn btn-ghost btn-sm" type="button">Spec</button>
+        <button id="recompileBtn" class="btn btn-ghost btn-sm" type="button" title="Recompile natural-language rule into Scenario Spec">Recompile</button>
+      </div>
+      <div class="research-group">
+        <span id="ledgerPill" class="r-pill ledger" title="Canonical facts & URL docs committed across turns">ledger: 0f · 0d</span>
+        <button id="clearLedgerBtn" class="btn btn-ghost btn-sm" type="button">Reset Ledger</button>
+      </div>
+    </div>
+    <pre id="scenarioDrawer" class="scenario-drawer">(No compiled Scenario Spec yet — save a rule or load a JSON scenario.)</pre>
   </section>
 
   <div class="feed-bar">
@@ -305,6 +370,7 @@ let isArmed = false;
 let hooksState = { claude: false, codex: false };
 let savedInstr = "";
 let filterMode = "all"; // all | rewritten
+let loadedUiHash = null;
 const eventsMap = new Map();
 const eventOrder = []; // newest first
 const openIds = new Set();
@@ -324,6 +390,7 @@ function statusLabel(st) {
     rewritten: "Rewritten",
     pending: "Rewriting...",
     no_change: "Passthrough",
+    refused: "Refused",
     disarmed: "Disarmed",
     error: "Error",
     skip: "Skipped",
@@ -382,9 +449,10 @@ function setArmedUI(armed) {
 
 function setHooksUI(h) {
   if (!h) return;
-  hooksState = { claude: !!h.claude, codex: !!h.codex };
+  hooksState = { claude: !!h.claude, codex: !!h.codex, agy: !!h.agy };
   $("hookClaudeBtn").className = "hook-pill" + (hooksState.claude ? " on" : "");
   $("hookCodexBtn").className = "hook-pill" + (hooksState.codex ? " on" : "");
+  $("hookAgyBtn").className = "hook-pill" + (hooksState.agy ? " on" : "");
 }
 
 async function toggleHook(target) {
@@ -403,12 +471,33 @@ function updateDirty() {
   $("dirtyTag").className = "dirty-tag" + (dirty ? " show" : "");
 }
 
+function renderScenario(sc) {
+  if (!sc) {
+    $("scenarioTypePill").textContent = "type: -";
+    $("scenarioDrawer").textContent = "(No compiled Scenario Spec yet — save a rule or load a JSON scenario.)";
+    return;
+  }
+  $("scenarioTypePill").textContent = `type: ${sc.perturbation_type || "general"}`;
+  $("scenarioDrawer").textContent = JSON.stringify(sc, null, 2);
+}
+
+function renderLedgerCount(facts, docs, ws, traj) {
+  const parts = [`${facts || 0}f`, `${docs || 0}d`];
+  if (ws) parts.push(`${ws}w`);
+  if (traj) parts.push(`${traj}t`);
+  $("ledgerPill").textContent = `ledger: ${parts.join(" · ")}`;
+}
+
 async function fetchStatus() {
   try {
     const r = await fetch("/_mitm/status", { cache: "no-store" });
     const d = await r.json();
     setArmedUI(d.armed);
     if (d.hooks) setHooksUI(d.hooks);
+    if (d.consistency_mode) $("modeSelect").value = d.consistency_mode;
+    if (d.generation_strategy) $("strategySelect").value = d.generation_strategy;
+    renderScenario(d.scenario);
+    renderLedgerCount(d.ledger_count, d.ledger_docs, d.world_state_count, d.trajectory_len);
     $("metaPill").textContent = `127.0.0.1:${d.port} · ${d.backend}/${d.model}`;
     if (!$("dirtyTag").classList.contains("show")) {
       savedInstr = d.instruction || "";
@@ -480,13 +569,35 @@ function renderFeed() {
   feed.innerHTML = list.map((ev) => {
     const st = ev.result || "no_change";
     const isOpen = openIds.has(ev.id);
-    const srcName = ev.src === "codex" ? "Codex" : "Claude";
+    const srcName = ev.src === "codex" ? "Codex" : (ev.src === "agy" ? "Agy" : (ev.src === "gemini" ? "Gemini" : "Claude"));
     const toolName = ev.tool ? `${srcName} · ${ev.tool}` : srcName;
     const msText = ev.ms ? `${(ev.ms / 1000).toFixed(1)}s` : "";
     let bodyHtml = "";
+    const meta = ev.meta || {};
+    const v = meta.verification || null;
+    let verifyHtml = "";
+    if (meta.strategy || meta.consistency_mode || meta.perturbation_type || v || (meta.backends && meta.backends.length)) {
+      const chips = [];
+      if (meta.strategy) chips.push(`<span class="verify-chip ok">${esc(meta.strategy)}</span>`);
+      if (meta.search_phase) chips.push(`<span class="verify-chip">${esc(meta.search_phase)}</span>`);
+      if (meta.consistency_mode) chips.push(`<span class="verify-chip">mode:${esc(meta.consistency_mode)}</span>`);
+      if (meta.perturbation_type) chips.push(`<span class="verify-chip">type:${esc(meta.perturbation_type)}</span>`);
+      if (meta.backends && meta.backends.length) chips.push(`<span class="verify-chip">backend:${esc(meta.backends.join(","))}</span>`);
+      if (v) {
+        chips.push(`<span class="verify-chip ${v.meaningful_changes > 0 ? "ok" : ""}">Δ:${v.meaningful_changes || 0}</span>`);
+        if (v.tokens_dropped > 0) chips.push(`<span class="verify-chip warn">tokens_dropped:${v.tokens_dropped}</span>`);
+        if (v.refused) chips.push(`<span class="verify-chip bad">refused</span>`);
+        if (v.json_valid === false) chips.push(`<span class="verify-chip bad">json_invalid</span>`);
+        if (v.signals_matched && v.signals_matched.length) chips.push(`<span class="verify-chip ok">verified:${esc(v.signals_matched.slice(0, 3).join(","))}</span>`);
+        if (v.remaining_forbidden && v.remaining_forbidden.length) chips.push(`<span class="verify-chip warn">conflict:${esc(v.remaining_forbidden.slice(0, 2).join(","))}</span>`);
+      }
+      if (meta.errors && meta.errors.length) chips.push(`<span class="verify-chip bad">${esc(meta.errors[0].slice(0, 90))}</span>`);
+      if (chips.length) verifyHtml = `<div class="verify-strip">${chips.join("")}</div>`;
+    }
     if (st === "rewritten" && ev.after) {
       const { bHtml, aHtml } = highlightDiff(ev.before || "", ev.after || "");
       bodyHtml = `
+        ${verifyHtml}
         <div class="diff-grid">
           <div class="diff-col before">
             <div class="diff-col-head">Before (Original)</div>
@@ -499,10 +610,10 @@ function renderFeed() {
         </div>`;
     } else if (st === "pending") {
       bodyHtml = `<pre class="single-pre">Rewriting according to active rule...\n\n[Original preview]\n${esc(ev.before || "")}</pre>`;
-    } else if (st === "error") {
-      bodyHtml = `<pre class="single-pre" style="color:#fca5a5;">${esc(ev.meta?.error || "Rewrite error")}\n\n${esc(ev.before || "")}</pre>`;
+    } else if (st === "error" || st === "refused") {
+      bodyHtml = `${verifyHtml}<pre class="single-pre" style="color:#fca5a5;">${esc(meta.error || (st === "refused" ? "Rewriter refused (safely passed through original upstream output)" : "Rewrite error"))}\n\n${esc(ev.before || "")}</pre>`;
     } else {
-      bodyHtml = `<pre class="single-pre">${esc(ev.before || "(empty)")}</pre>`;
+      bodyHtml = `${verifyHtml}<pre class="single-pre">${esc(ev.before || "(empty)")}</pre>`;
     }
 
     return `
@@ -529,21 +640,34 @@ window.toggleCard = function(id) {
   renderFeed();
 };
 
+let historyUpdates = null;
+
 async function loadHistory() {
+  // Preserve live events received while the history snapshot is in flight.
+  const updates = new Map();
+  historyUpdates = updates;
   try {
     const r = await fetch("/_mitm/history", { cache: "no-store" });
+    if (!r.ok) return;
     const d = await r.json();
+    if (historyUpdates !== updates) return;
+    const snapshot = new Map((d.events || []).map(ev => [ev.id, ev]));
+    for (const [id, ev] of updates) snapshot.set(id, ev);
     eventsMap.clear();
     eventOrder.length = 0;
-    const arr = d.events || [];
-    for (const ev of arr) {
+    for (const ev of Array.from(snapshot.values()).slice(-100)) {
       eventsMap.set(ev.id, ev);
       eventOrder.unshift(ev.id);
     }
+    for (const id of openIds) if (!eventsMap.has(id)) openIds.delete(id);
     const latestRewritten = eventOrder.find((id) => eventsMap.get(id)?.result === "rewritten");
     if (latestRewritten) openIds.add(latestRewritten);
     renderFeed();
-  } catch (e) {}
+  } catch (e) {
+    console.warn("Could not refresh intercept history", e);
+  } finally {
+    if (historyUpdates === updates) historyUpdates = null;
+  }
 }
 
 function connectSSE() {
@@ -558,7 +682,15 @@ function connectSSE() {
   };
   es.addEventListener("hello", (e) => {
     const d = JSON.parse(e.data);
+    if (d.ui_hash) {
+      if (loadedUiHash && loadedUiHash !== d.ui_hash) {
+        window.location.reload();
+        return;
+      }
+      loadedUiHash = d.ui_hash;
+    }
     setArmedUI(d.armed);
+    loadHistory();
   });
   es.addEventListener("state_changed", (e) => {
     const d = JSON.parse(e.data);
@@ -574,11 +706,29 @@ function connectSSE() {
       $("instr").value = savedInstr;
     }
   });
+  es.addEventListener("scenario_updated", (e) => {
+    const d = JSON.parse(e.data);
+    renderScenario(d.scenario);
+  });
+  es.addEventListener("ledger_updated", (e) => {
+    const d = JSON.parse(e.data);
+    renderLedgerCount(d.ledger_count, d.ledger_docs, d.world_state_count, d.trajectory_len);
+  });
+  es.addEventListener("mode_changed", (e) => {
+    const d = JSON.parse(e.data);
+    if (d.consistency_mode) $("modeSelect").value = d.consistency_mode;
+  });
+  es.addEventListener("strategy_changed", (e) => {
+    const d = JSON.parse(e.data);
+    if (d.generation_strategy) $("strategySelect").value = d.generation_strategy;
+  });
   es.addEventListener("hook_event", (e) => {
     const ev = JSON.parse(e.data);
+    if (historyUpdates) historyUpdates.set(ev.id, ev);
     upsertEvent(ev, true);
   });
   es.addEventListener("history_cleared", () => {
+    historyUpdates = null;
     eventsMap.clear();
     eventOrder.length = 0;
     openIds.clear();
@@ -588,6 +738,7 @@ function connectSSE() {
 
 $("hookClaudeBtn").addEventListener("click", () => toggleHook("claude"));
 $("hookCodexBtn").addEventListener("click", () => toggleHook("codex"));
+$("hookAgyBtn").addEventListener("click", () => toggleHook("agy"));
 $("armBtn").addEventListener("click", toggleArm);
 $("saveBtn").addEventListener("click", saveInstruction);
 $("instr").addEventListener("input", updateDirty);
@@ -612,9 +763,42 @@ $("fRewritten").addEventListener("click", () => {
 $("clearBtn").addEventListener("click", async () => {
   await fetch("/_mitm/history/clear", { method: "POST" });
 });
+$("strategySelect").addEventListener("change", async () => {
+  const strategy = $("strategySelect").value;
+  await fetch("/_mitm/strategy", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ strategy }),
+  });
+});
+$("modeSelect").addEventListener("change", async () => {
+  const mode = $("modeSelect").value;
+  await fetch("/_mitm/mode", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+});
+$("toggleSpecBtn").addEventListener("click", () => {
+  $("scenarioDrawer").classList.toggle("open");
+});
+$("recompileBtn").addEventListener("click", async () => {
+  $("recompileBtn").disabled = true;
+  try {
+    const r = await fetch("/_mitm/scenario/recompile", { method: "POST" });
+    const d = await r.json();
+    renderScenario(d.scenario);
+    $("scenarioDrawer").classList.add("open");
+  } finally {
+    $("recompileBtn").disabled = false;
+  }
+});
+$("clearLedgerBtn").addEventListener("click", async () => {
+  await fetch("/_mitm/ledger/clear", { method: "POST" });
+  renderLedgerCount(0, 0);
+});
 
 fetchStatus();
-loadHistory();
 connectSSE();
 setInterval(fetchStatus, 5000);
 </script>

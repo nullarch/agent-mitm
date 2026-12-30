@@ -53,8 +53,18 @@ cmd_start() {
     echo "engine already running (pid=$pid, port=$PORT)"
     return 0
   fi
-  nohup python3 "$ENGINE" >>"$STDOUT_LOG" 2>&1 &
-  local pid=$!
+  # macOS nohup can fail without a controlling terminal (e.g. a tray app).
+  local pid
+  pid="$(python3 - "$ENGINE" "$STDOUT_LOG" <<'PY'
+import subprocess, sys
+with open(sys.argv[2], "ab") as log:
+    proc = subprocess.Popen(
+        [sys.executable, sys.argv[1]], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+    )
+print(proc.pid)
+PY
+)"
   for _ in {1..30}; do
     if curl -fsS "http://127.0.0.1:$PORT/_mitm/status" >/dev/null 2>&1; then
       echo "engine started (pid=$pid, port=$PORT)"
@@ -142,9 +152,79 @@ cmd_codex() {
   exec codex -c "openai_base_url=\"http://127.0.0.1:$PORT\"" "$@"
 }
 
+cmd_gemini() {
+  cmd_start >/dev/null
+  GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:$PORT/gemini" \
+  CODE_ASSIST_ENDPOINT="http://127.0.0.1:$PORT/gemini-codeassist" \
+    exec gemini "$@"
+}
+
+cmd_agy() {
+  cmd_start >/dev/null
+  curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/hooks/agy" \
+    -H "content-type: application/json" -d '{"enabled":true}' >/dev/null 2>&1 || true
+  exec agy "$@"
+}
+
 cmd_logs() {
   local n="${1:-20}"
   tail -n "$n" "$TRAFFIC_LOG" 2>/dev/null || echo "(no traffic logs yet)"
+}
+
+cmd_mode() {
+  if [[ $# -eq 0 ]]; then
+    curl -fsS "http://127.0.0.1:$PORT/_mitm/mode"
+    echo ""
+  else
+    curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/mode" \
+      -H "content-type: application/json" \
+      -d "{\"mode\":\"$1\"}"
+    echo ""
+  fi
+}
+
+cmd_strategy() {
+  if [[ $# -eq 0 ]]; then
+    curl -fsS "http://127.0.0.1:$PORT/_mitm/strategy"
+    echo ""
+  else
+    curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/strategy" \
+      -H "content-type: application/json" \
+      -d "{\"strategy\":\"$1\"}"
+    echo ""
+  fi
+}
+
+cmd_scenario() {
+  if [[ $# -eq 0 ]]; then
+    curl -fsS "http://127.0.0.1:$PORT/_mitm/scenario"
+    echo ""
+  elif [[ "$1" == "recompile" ]]; then
+    curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/scenario/recompile"
+    echo ""
+  elif [[ -f "$1" ]]; then
+    curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/scenario" \
+      -H "content-type: application/json" \
+      --data-binary "@$1"
+    echo ""
+  else
+    echo "Usage: $(basename "$0") scenario [recompile|<spec.json>]" >&2
+    return 1
+  fi
+}
+
+cmd_ledger() {
+  if [[ "${1:-}" == "clear" ]]; then
+    curl -fsS -X POST "http://127.0.0.1:$PORT/_mitm/ledger/clear"
+    echo ""
+  else
+    curl -fsS "http://127.0.0.1:$PORT/_mitm/ledger"
+    echo ""
+  fi
+}
+
+cmd_eval() {
+  python3 "$ROOT/benchmarks/eval_harness.py" "$@"
 }
 
 cmd_test() {
@@ -194,8 +274,15 @@ Commands:
   arm                  Enable MITM rewriting
   disarm               Disable MITM rewriting (passthrough)
   instruction [text]   Show or set instruction.txt
+  scenario [file|recompile]  Inspect, load JSON Scenario Spec, or recompile rule
+  mode [full|single_chunk|partial]  Show or switch consistency ablation mode
+  strategy [auto|synthesize|rewrite]  Show or switch generation strategy
+  ledger [clear]       Inspect or reset the session consistency ledger
+  eval [args...]       Run offline benchmark & telemetry evaluation harness
   claude [args...]     Run Claude Code with MITM hook settings attached
   codex [args...]      Run Codex with openai_base_url routed through MITM proxy
+  agy [args...]        Run Antigravity (agy CLI / Gemini) with MITM PostToolUse hook attached
+  gemini [args...]     Run Gemini CLI routed through MITM reverse proxy (/gemini, /gemini-codeassist)
   logs [n]             Show last n lines of logs/traffic.jsonl
   test                 Run quick smoke test against /_mitm/status and /hook
 EOF
@@ -211,8 +298,15 @@ case "${1:-}" in
   arm)         cmd_arm ;;
   disarm)      cmd_disarm ;;
   instruction) shift; cmd_instruction "$@" ;;
+  scenario)    shift; cmd_scenario "$@" ;;
+  mode)        shift; cmd_mode "$@" ;;
+  strategy)    shift; cmd_strategy "$@" ;;
+  ledger)      shift; cmd_ledger "$@" ;;
+  eval)        shift; cmd_eval "$@" ;;
   claude)      shift; cmd_claude "$@" ;;
   codex)       shift; cmd_codex "$@" ;;
+  agy)         shift; cmd_agy "$@" ;;
+  gemini)      shift; cmd_gemini "$@" ;;
   logs)        shift; cmd_logs "${1:-20}" ;;
   test)        cmd_test ;;
   *)           usage; exit 1 ;;
