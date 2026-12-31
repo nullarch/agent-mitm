@@ -29,21 +29,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func restartMarkerPath() -> String {
+        return projectRoot + "/state/restarting"
+    }
+
+    private func disconnectAllHooksFallback() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = [
+            "python3", "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import engine; engine.disconnect_all_hooks(broadcast=False)",
+            projectRoot
+        ]
+        p.currentDirectoryURL = URL(fileURLWithPath: projectRoot)
+        var env = ProcessInfo.processInfo.environment
+        let extraPaths = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"
+        env["PATH"] = extraPaths + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        p.environment = env
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {}
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
-        // Safely disconnect Codex proxy when app quits so Codex won't fail to connect
-        if let url = URL(string: "http://127.0.0.1:\(port)/_mitm/hooks/codex") {
+        try? FileManager.default.removeItem(atPath: restartMarkerPath())
+
+        // Safely disconnect ALL global hooks (claude, codex, agy) when app quits
+        var disconnectedViaHttp = false
+        if let url = URL(string: "http://127.0.0.1:\(port)/_mitm/hooks/disconnect_all") {
             let sem = DispatchSemaphore(value: 0)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "content-type")
-            req.httpBody = Data("{\"enabled\":false}".utf8)
-            req.timeoutInterval = 1.0
-            URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
-            _ = sem.wait(timeout: .now() + 1.0)
+            req.httpBody = Data("{}".utf8)
+            req.timeoutInterval = 1.5
+            URLSession.shared.dataTask(with: req) { _, resp, _ in
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                    disconnectedViaHttp = true
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 1.5)
         }
         if let proc = engineProc, proc.isRunning {
             proc.terminate()
+            engineProc = nil
+        }
+        let mitmCli = projectRoot + "/bin/mitm"
+        if FileManager.default.isExecutableFile(atPath: mitmCli) {
+            let stopProc = Process()
+            stopProc.executableURL = URL(fileURLWithPath: mitmCli)
+            stopProc.arguments = ["stop"]
+            var env = ProcessInfo.processInfo.environment
+            let extraPaths = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"
+            env["PATH"] = extraPaths + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+            stopProc.environment = env
+            do {
+                try stopProc.run()
+                stopProc.waitUntilExit()
+                return
+            } catch {}
+        }
+        if !disconnectedViaHttp {
+            disconnectAllHooksFallback()
         }
     }
 
@@ -248,6 +298,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func restartEngine() {
+        let stateDir = projectRoot + "/state"
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: restartMarkerPath(), contents: Data())
+
         if let proc = engineProc, proc.isRunning {
             proc.terminate()
             engineProc = nil
@@ -257,6 +311,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: mitmCli)
             p.arguments = ["restart"]
+            var env = ProcessInfo.processInfo.environment
+            let extraPaths = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"
+            env["PATH"] = extraPaths + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+            p.environment = env
             p.terminationHandler = { [weak self] _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     self?.loadUI()
@@ -266,6 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try? p.run()
         } else {
             startEngineProcess()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.loadUI()
+                self?.refreshStatus()
+            }
         }
     }
 

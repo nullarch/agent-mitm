@@ -189,31 +189,87 @@ namespace AgentMITM
             }
         }
 
+        private string RestartMarkerPath()
+        {
+            return Path.Combine(_rootDir, "state", "restarting");
+        }
+
+        private void StopEngineProcessAndPid()
+        {
+            try
+            {
+                if (_engineProc != null && !_engineProc.HasExited)
+                {
+                    _engineProc.Kill();
+                    _engineProc = null;
+                }
+                var pidFile = Path.Combine(_rootDir, "state", "engine.pid");
+                if (File.Exists(pidFile))
+                {
+                    int pid;
+                    if (int.TryParse(File.ReadAllText(pidFile).Trim(), out pid))
+                    {
+                        try
+                        {
+                            var proc = Process.GetProcessById(pid);
+                            if (proc.ProcessName.ToLowerInvariant().Contains("python"))
+                            {
+                                proc.Kill();
+                            }
+                        }
+                        catch { }
+                    }
+                    try { File.Delete(pidFile); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private void DisconnectAllHooksFallback()
+        {
+            string[] pyCandidates = { "pythonw.exe", "python.exe", "py.exe" };
+            foreach (var py in pyCandidates)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = py,
+                        Arguments = "-c \"import sys; sys.path.insert(0, sys.argv[1]); import engine; engine.disconnect_all_hooks(broadcast=False)\" \"" + _rootDir + "\"",
+                        WorkingDirectory = _rootDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    };
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (proc != null)
+                        {
+                            proc.WaitForExit(3000);
+                            return;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
         private void RestartEngine()
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                var marker = RestartMarkerPath();
                 try
                 {
-                    if (_engineProc != null && !_engineProc.HasExited)
-                    {
-                        _engineProc.Kill();
-                        _engineProc = null;
-                    }
-                    var pidFile = Path.Combine(_rootDir, "state", "engine.pid");
-                    if (File.Exists(pidFile))
-                    {
-                        int pid;
-                        if (int.TryParse(File.ReadAllText(pidFile).Trim(), out pid))
-                        {
-                            try { Process.GetProcessById(pid).Kill(); } catch { }
-                        }
-                    }
+                    Directory.CreateDirectory(Path.Combine(_rootDir, "state"));
+                    File.WriteAllText(marker, "");
+                    StopEngineProcessAndPid();
                 }
                 catch { }
                 Thread.Sleep(300);
                 StartEngineProcess();
                 Thread.Sleep(800);
+                try { if (File.Exists(marker)) File.Delete(marker); } catch { }
                 RefreshStatusAsync();
             });
         }
@@ -318,24 +374,34 @@ namespace AgentMITM
         {
             _pollTimer.Stop();
             _tray.Visible = false;
-            // Safely remove Codex proxy override when tray app exits
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + "/_mitm/hooks/codex");
+                var marker = RestartMarkerPath();
+                if (File.Exists(marker)) File.Delete(marker);
+            }
+            catch { }
+            // Safely disconnect ALL global hooks (claude, codex, agy) when tray app exits
+            bool disconnectedViaHttp = false;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(BaseUrl() + "/_mitm/hooks/disconnect_all");
                 req.Method = "POST";
                 req.ContentType = "application/json";
-                var bytes = Encoding.UTF8.GetBytes("{\"enabled\":false}");
+                var bytes = Encoding.UTF8.GetBytes("{}");
                 req.ContentLength = bytes.Length;
-                req.Timeout = 1000;
+                req.Timeout = 1500;
                 using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
-                using (req.GetResponse()) { }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    disconnectedViaHttp = (resp.StatusCode == HttpStatusCode.OK);
+                }
             }
             catch { }
-            try
+            StopEngineProcessAndPid();
+            if (!disconnectedViaHttp)
             {
-                if (_engineProc != null && !_engineProc.HasExited) _engineProc.Kill();
+                DisconnectAllHooksFallback();
             }
-            catch { }
             ExitThread();
         }
     }

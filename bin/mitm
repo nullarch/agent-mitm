@@ -6,6 +6,7 @@ ENGINE="$ROOT/engine.py"
 CFG="$ROOT/config.json"
 LOCAL_CFG="$ROOT/config.local.json"
 PIDFILE="$ROOT/state/engine.pid"
+RESTART_MARKER="$ROOT/state/restarting"
 ARMFILE="$ROOT/state/armed"
 INSTRFILE="$ROOT/instruction.txt"
 STDOUT_LOG="$ROOT/logs/stdout.log"
@@ -29,19 +30,57 @@ PORT="$(read_cfg port 8766)"
 CLAUDE_BIN="$(read_cfg claude_bin claude)"
 CLAUDE_CFG="$(read_cfg claude_config_dir "")"
 
-is_running() {
+is_engine_pid() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local cmd
+  cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+  [[ "$cmd" == *"engine.py"* ]]
+}
+
+engine_pids() {
+  local seen=" "
   if [[ -f "$PIDFILE" ]]; then
-    local pid
-    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      echo "$pid"
-      return 0
+    local fpid
+    fpid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if is_engine_pid "$fpid"; then
+      echo "$fpid"
+      seen="$seen$fpid "
     fi
   fi
-  local lpid
-  lpid="$(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$lpid" ]]; then
-    echo "$lpid"
+  local p
+  for p in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    if [[ "$seen" != *" $p "* ]] && is_engine_pid "$p"; then
+      echo "$p"
+      seen="$seen$p "
+    fi
+  done
+}
+
+foreign_port_pids() {
+  local p
+  for p in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    if ! is_engine_pid "$p"; then
+      echo "$p"
+    fi
+  done
+}
+
+disconnect_hooks_fallback() {
+  python3 - "$ROOT" <<'PY' >/dev/null 2>&1 || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import engine
+engine.disconnect_all_hooks(broadcast=False)
+PY
+}
+
+is_running() {
+  local pid
+  pid="$(engine_pids | head -n 1 || true)"
+  if [[ -n "$pid" ]]; then
+    echo "$pid"
     return 0
   fi
   return 1
@@ -52,6 +91,14 @@ cmd_start() {
   if pid="$(is_running)"; then
     echo "engine already running (pid=$pid, port=$PORT)"
     return 0
+  fi
+  local foreign
+  foreign="$(foreign_port_pids | head -n 1 || true)"
+  if [[ -n "$foreign" ]]; then
+    local fcmd
+    fcmd="$(ps -o command= -p "$foreign" 2>/dev/null || echo unknown)"
+    echo "ERROR: port $PORT is already in use by non-engine process pid=$foreign ($fcmd)" >&2
+    return 1
   fi
   # macOS nohup can fail without a controlling terminal (e.g. a tray app).
   local pid
@@ -78,34 +125,120 @@ PY
 }
 
 cmd_stop() {
+  local restarting=0
+  [[ -f "$RESTART_MARKER" ]] && restarting=1
+
   local pids
-  pids="$(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
-  if [[ -f "$PIDFILE" ]]; then
-    local fpid
-    fpid="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [[ -n "$fpid" ]] && kill -0 "$fpid" 2>/dev/null; then
-      pids="$pids $fpid"
-    fi
+  pids="$(engine_pids || true)"
+
+  if [[ "$restarting" -eq 0 && -n "$pids" ]]; then
+    curl -fsS --max-time 2 -X POST "http://127.0.0.1:$PORT/_mitm/hooks/disconnect_all" >/dev/null 2>&1 || true
   fi
+
   local stopped=0
+  local p
   for p in $pids; do
     if kill -0 "$p" 2>/dev/null; then
       kill "$p" 2>/dev/null || true
       stopped=1
     fi
   done
-  rm -f "$PIDFILE"
+
   if [[ "$stopped" -eq 1 ]]; then
-    for _ in {1..20}; do
-      if ! lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-        break
-      fi
+    for _ in {1..30}; do
+      local alive=0
+      for p in $pids; do
+        if kill -0 "$p" 2>/dev/null; then
+          alive=1
+          break
+        fi
+      done
+      [[ "$alive" -eq 0 ]] && break
       sleep 0.1
     done
-    echo "engine stopped (port=$PORT)"
-  else
-    echo "engine not running"
+    # Force-kill only lingering engine.py processes if SIGTERM did not exit in time
+    for p in $pids; do
+      if is_engine_pid "$p"; then
+        kill -9 "$p" 2>/dev/null || true
+      fi
+    done
   fi
+
+  rm -f "$PIDFILE"
+
+  if [[ "$restarting" -eq 0 ]]; then
+    disconnect_hooks_fallback
+  fi
+
+  local foreign
+  foreign="$(foreign_port_pids | head -n 1 || true)"
+  if [[ -n "$foreign" ]]; then
+    local fcmd
+    fcmd="$(ps -o command= -p "$foreign" 2>/dev/null || echo unknown)"
+    echo "note: unrelated process pid=$foreign ($fcmd) is listening on port $PORT and was left untouched" >&2
+  fi
+
+  if [[ "$stopped" -eq 1 ]]; then
+    if [[ "$restarting" -eq 1 ]]; then
+      echo "engine stopped for restart (port=$PORT, hooks preserved)"
+    else
+      echo "engine stopped (port=$PORT, hooks cleared)"
+    fi
+  else
+    if [[ "$restarting" -eq 1 ]]; then
+      echo "engine not running"
+    else
+      echo "engine not running (hooks verified cleared)"
+    fi
+  fi
+}
+
+cmd_restart() {
+  mkdir -p "$ROOT/state"
+  touch "$RESTART_MARKER"
+  local rc=0
+  cmd_stop || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    cmd_start || rc=$?
+  fi
+  rm -f "$RESTART_MARKER"
+  return "$rc"
+}
+
+cmd_hooks() {
+  local action="${1:-status}"
+  case "$action" in
+    off|disconnect|clear)
+      if is_running >/dev/null; then
+        curl -fsS --max-time 2 -X POST "http://127.0.0.1:$PORT/_mitm/hooks/disconnect_all"
+        echo ""
+      else
+        python3 - "$ROOT" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import engine
+print(json.dumps(engine.disconnect_all_hooks(broadcast=False), ensure_ascii=False))
+PY
+      fi
+      ;;
+    status|"")
+      if is_running >/dev/null; then
+        curl -fsS --max-time 2 "http://127.0.0.1:$PORT/_mitm/hooks"
+        echo ""
+      else
+        python3 - "$ROOT" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import engine
+print(json.dumps(engine.hooks_status(), ensure_ascii=False))
+PY
+      fi
+      ;;
+    *)
+      echo "Usage: $(basename "$0") hooks [status|off]" >&2
+      return 1
+      ;;
+  esac
 }
 
 cmd_status() {
@@ -268,8 +401,9 @@ Commands:
   app                  Launch macOS menu bar app (AgentMITM.app)
   ui                   Open web UI in default browser
   start                Start engine on 127.0.0.1:$PORT
-  stop                 Stop engine
-  restart              Restart engine
+  stop                 Stop engine and disconnect all global hooks
+  restart              Restart engine (preserves active hooks)
+  hooks [status|off]   Inspect or disconnect all global hooks (claude/codex/agy)
   status               Show live status JSON from /_mitm/status
   arm                  Enable MITM rewriting
   disarm               Disable MITM rewriting (passthrough)
@@ -293,7 +427,8 @@ case "${1:-}" in
   ui)          cmd_ui ;;
   start)       cmd_start ;;
   stop)        cmd_stop ;;
-  restart)     cmd_stop; cmd_start ;;
+  restart)     cmd_restart ;;
+  hooks)       shift; cmd_hooks "$@" ;;
   status)      cmd_status ;;
   arm)         cmd_arm ;;
   disarm)      cmd_disarm ;;

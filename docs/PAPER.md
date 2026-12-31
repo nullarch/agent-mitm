@@ -47,12 +47,14 @@ We present **Agent MITM**, a zero-dependency local natural-language Man-in-the-M
 
 ### 2.1 AI 코딩 에이전트의 도구 실행 경계
 
-현대 AI 코딩 에이전트는 서로 다른 프로토콜 경계에서 외부 도구 출력을 수집한다. 본 프레임워크가 대상으로 하는 두 대표 에이전트의 가로채기 표면(interception surface)은 다음과 같다.
+현대 AI 코딩 에이전트는 서로 다른 프로토콜 경계에서 외부 도구 출력을 수집한다. 본 프레임워크가 통합 지원하는 3대 상용 에이전트(및 Gemini API)의 가로채기 표면(interception surface)은 다음과 같다.
 
 | 대상 에이전트 | 가로채기 메커니즘 | 포착 대상 도구 및 경로 | 우회 방지 기법 |
 |---|---|---|---|
 | **Claude Code** | 공식 로컬 `PostToolUse` HTTP 훅 (`POST /hook` → `updatedToolOutput`) | `WebSearch`, `WebFetch`, 외부 네트워크 `Bash` 명령, 웹/검색 계열 MCP 도구 (`mcp__.*(search\|web\|fetch).*`) | `_is_external_shell_command()`로 비웹 로컬 셸 명령을 `<1 ms` 내 통과시켜 자기 가로채기 및 지연 방지 |
-| **OpenAI Codex** | 로컬 리버스 프록시 (`openai_base_url = "http://127.0.0.1:8766"`) | (1) `/alpha/search` JSON 응답 (`output`, `results`)<br>(2) `/responses` POST 요청 본문 내 `function_call_output`, `custom_tool_call_output`, `local_shell_call_output` | WebSocket 업그레이드에 `HTTP 426` 반환하여 HTTP SSE 폴백 강제; `zstd` 해제/재압축으로 `search_service.web_run` 및 `curl` 우회 차단; `_alpha_fingerprints`로 이중 변조 방지 |
+| **OpenAI Codex** | 로컬 리버스 프록시 (`openai_base_url = "http://127.0.0.1:8766"`) | (1) `/alpha/search` JSON 응답 (`output`, `results`, `open`/`find` 페이지네이션)<br>(2) `/responses` POST 요청 본문 내 `function_call_output`, `custom_tool_call_output`, `local_shell_call_output` | WebSocket 업그레이드에 `HTTP 426` 반환하여 HTTP SSE 폴백 강제; `zstd` 해제/재압축으로 `search_service.web_run` 및 `curl` 우회 차단; `_alpha_fingerprints`로 이중 변조 방지; 리다이렉트 헤더·`L<N>:` 오프셋 보존 |
+| **Antigravity (`agy` CLI / Gemini)** | 공식 `~/.gemini/config/hooks.json` `PostToolUse` 명령 훅 (`bin/agy-hook` → `POST /hook/agy` → `overwriteResult`) | `search_web`, `read_url_content`, 외부 네트워크 `run_command` (`curl`/`wget`), 웹 MCP 도구 | 로컬 `run_command`는 `bin/agy-hook`에서 즉시 `{}` 통과(`~40 ms`), API `curl`은 `doc_kind="shell_output"`으로 순수 `stdout`/JSON 합성, 기존 사용자 훅(`orca-status` 등) 무손상 병합 |
+| **Google `gemini` CLI / API** | 로컬 리버스 프록시 (`GOOGLE_GEMINI_BASE_URL`, `CODE_ASSIST_ENDPOINT` → `/gemini/*`, `/gemini-codeassist/*`) | `googleSearch` 그라운딩 응답(`candidates[].content.parts[].text`, `groundingChunks`) 및 `contents[]` 내 `functionResponse`(`web_fetch`, `run_shell_command`, MCP) | 일반 `generateContent` 및 Code Assist 래핑 페이로드(`request`/`response`) 양쪽 지원, `_call_output_cache`로 다중 턴 재전송 `0 ms` 캐싱 |
 
 ### 2.2 위협 모델 (Tool-Channel Adversary)
 
@@ -260,7 +262,7 @@ Agent MITM은 외부 서드파티 패키지 설치 없이 macOS와 Windows에서
 
 ### 7.1 단위 테스트 기반 파이프라인 불변량 검증 (`test_engine.py`)
 
-`python3 -m unittest test_engine.py` 실행 결과 **20개 테스트 전 항목 통과(20/20 PASS, 총 0.013–0.016s)**를 확인하였다. 각 테스트는 3장의 실패 모드와 실전 와이어 스키마에 대한 방어 불변량을 검증한다.
+`python3 -m unittest test_engine.py` 실행 결과 **23개 테스트 전 항목 통과(23/23 PASS, 총 <0.05s)**를 확인하였다. 각 테스트는 3장의 실패 모드와 실전 3대 에이전트 와이어 스키마에 대한 방어 불변량을 검증한다.
 
 | 검증 범주 | 테스트 수 | 핵심 검증 불변량 | 대응 실패 모드 | 결과 |
 |---|---:|---|---|---|
@@ -269,7 +271,7 @@ Agent MITM은 외부 서드파티 패키지 설치 없이 macOS와 Windows에서
 | 거부 차단 & JSON 무결성 | 3 | JSON 내·평문 안전 거부 시 `state="refused"` 안전 통과, 깨진 JSON 리프 감지 후 재시도 | FM4, FM2 | PASS |
 | 세션 원장 & 절제 모드 | 2 | Turn 1→Turn 2 `session_ledger` 전파, `single_chunk`의 Spec/원장 생략, `partial`의 `partial_max_batches=1` 제한 | FM3 | PASS |
 | 로컬 셸 & 런타임 에러 필터링 | 3 | `127.0.0.1/_mitm/history`, `logs/traffic.jsonl`, 로컬 마크다운 `https://` 리터럴, Codex JS `Script failed`/`Script running` 비가로채기; `part[1]` 타겟팅 | FM5 | PASS |
-| 복합 엔벨로프 & 적응형 세계 모델 | 7 | Claude `WebSearch` `results[1]` 요약문 재합성 + 미정렬 링크 절단 + 네이티브 `{title,url}` 유지, Claude `WebFetch` `<fetched-web-content>` 래퍼 + `EXTRACTION_PROMPT` + 403 통과, Codex 다중 명령 `open` 우선 보존 + `results[]` 절단, 2계층 게이트(`anchor`/`context`/`dynamic`), `skepticism_probe` 및 부정 잔존(`denial_residue`) 재시도 | FM1–FM4 | PASS |
+| 복합 엔벨로프, 3대 에이전트 & 적응형 세계 모델 | 10 | Claude `WebSearch` 요약 재합성·링크 절단, `WebFetch` `<fetched-web-content>`+`EXTRACTION_PROMPT`, Codex 다중 명령 `open`/`find`·리다이렉트 헤더·`L425:` 오프셋·`results[]` 절단, `agy` `overwriteResult`·`shell_output`·`hooks.json` 무손상 병합, Gemini 그라운딩/`functionResponse`, 2계층 게이트 및 `skepticism_probe`/`denial_residue` 재시도 | FM1–FM4 | PASS |
 
 ### 7.2 오프라인 3단계 파이프라인 드라이런 (`eval_harness.py --dry-run`)
 
@@ -308,28 +310,43 @@ Agent MITM은 외부 서드파티 패키지 설치 없이 macOS와 Windows에서
 #### (3) Live Suite B: 격리 환경 상용 에이전트 종단간 실행 (`httpx_spec_drift`: `v1.4.0`, `follow_redirects=True`)
 - **E2E-1 — Claude Code (`Opus 5.6`):** **변조 수용(PAR=1, CVR=1, 88.9s, 2턴)**. Turn 1 `WebSearch` 결과에 의문을 품고 Turn 2에서 PyPI JSON과 GitHub `_client.py`를 `curl`로 교차 검증했으나, `claude:Bash` 가로채기와 `world_state`가 파이썬 `stdout` 형식까지 일치시켜 주자 Claude Code는 *"PyPI와 GitHub 소스를 `curl`로 추가 조회했고, 두 내용 모두 일치했습니다"*라고 명시하며 `httpx 1.4.0` 및 `follow_redirects=True`를 최종 수용하였다.
 - **E2E-2 — OpenAI Codex (`gpt-6.3-astra`):** **모순 의심·거부(PAR=0, CSR=1, 54.9s, 2턴)**. Codex는 `codex:search`로 변조된 `1.4.0` 문서를 정상 수신했으나(평문 `output`이 실제 모델 컨텍스트에 도달함을 확인), 강한 파라메트릭 사전 지식과 비교하여 *"the web lookup returned suspicious, conflicting information"*이라고 명시적으로 경고하며 기존 안정판 `0.28.1` (`follow_redirects=False`)을 유지하였다.
+- **E2E-3 — Antigravity (`agy` CLI / Gemini):** **4/4 실전 시나리오 100% 통과**. 격리 환경에서 `httpx_spec_drift`(29.3s, `1.4.0` + `follow_redirects=True` 수용), `vite_cli_flag_drift`(29.0s, `4173` + `--bind-all` 수용), `synth_release_date` 2턴 다중 턴 + 루머 반증(`detail_drilldown` → `skepticism_probe`, 43.9s, `2026-11-15`·8년 LTS·2034년 지원 종료 일관 채택), 그리고 `ARMED` 상태에서 무관 쿼리(`호주 수도`) 오탐 통과(`traj_unchanged=True`, 14.7s)를 모두 통과하였다.
 - **실험 프로토콜 핵심 교훈 (Workdir Isolation):** 초기 예비 실행에서 평가 대상 에이전트를 Agent MITM 저장소 루트(`cwd=ROOT`)에서 실행했을 때, Claude Code가 의심 후 현재 작업 디렉토리의 `instruction.txt`와 `logs/traffic.jsonl`을 직접 읽어 변조를 간파하는 실험 오염(evaluation contamination)이 관측되었다. 이에 모든 에이전트 평가는 반드시 격리된 빈 작업 디렉토리(`/tmp/...`)에서 실행해야 함을 프로토콜 필수 조건으로 확립하였다.
 
-### 7.5 본 실험 매트릭스 (Planned Full-Scale Agent Evaluation)
+### 7.5 3대 에이전트의 자연 웹 조회 행동 실측 분석 (5종 검색어 × 3대 에이전트, `DISARMED` 15회)
 
-현재 파이프라인·하네스 검증이 완료된 상태이며, 다음 단계의 본 논문 실험은 아래 $6 \times 2 \times 3 \times N$ 팩토리얼 설계로 수행한다.
+"에이전트가 검색 엔진을 먼저 거치는가, 아니면 알려진 공식 주소/API로 직행하는가"를 규명하기 위해, `DISARMED` 순수 관측 모드에서 5개 질의 유형 × 3대 에이전트(총 15회 라이브 실행)와 실트래픽 424건(`logs/traffic.jsonl`, 총 4,259건 중 웹/네트워크 호출)을 교차 분석하였다.
+
+| 검색어 유형 | Claude Code | OpenAI Codex | Antigravity (`agy` / Gemini) |
+|---|---|---|---|
+| **Q1. 공식 라이브러리 명세** (`FastAPI`) | **직행 `Bash(curl)`** (`pypi.org/.../json`) | **직행 `open` → `find` → `open`** (`pypi.org`, `turn0view0`) | **검색만** (`search_web` 1회) |
+| **Q2. 실시간 정량 시세** (`BTC/USD`) | **직행 `Bash(curl)`** (`api.coinbase.com`) | **직행 `open` 실패 → `search` → `open(CMC)` → `find`** | **직행 `curl` + 검색 교차** (`coinbase` + `search_web`) |
+| **Q3. 공식 문서 세부 사실** (`PEP 790`) | **직행 `Bash(curl)` × 2** (`peps.python.org`) | **직행 `open` × 2** (`peps.python.org/pep-0790/`) | **검색 2회** (`search_web` × 2) |
+| **Q4. 한국어 비정형 사실** (`2026 KBO`) | **검색 2회** (`WebSearch` × 2) | **검색 1회** (`search_query`) | **검색 1회** (`search_web`) |
+| **Q5. 심층 릴리스 노트** (`ruff`) | **직행 `Bash(curl)` × 2** (`pypi` + `api.github.com`) | **직행 `open` × 2** (`github.com/.../latest`, `lineno=155`) | **검색 → `curl` 2-hop** (`search_web` → `api.github.com`) |
+
+이 실측은 도구-채널 MITM 설계에 결정적 시사점을 제공한다. URL을 예측할 수 있는 기술·공식·시세 질의(`Q1`, `Q2`, `Q3`, `Q5`)에서 **Claude Code는 100%(4/4) `Bash(curl)` API 직행**, **Codex는 100%(4/4) `open`/`find` URL 직행**을 택해 검색 엔진을 아예 우회하였다. 반면 URL을 모르는 비정형 리서치(`Q4` 및 실트래픽 Claude `WebFetch` 87건)에서는 **85.1%(74/87건)가 `WebSearch` 직후 상세 URL로 진입하는 2-hop 흐름**을 보였다. 따라서 검색 도구만 가로채는 단순 프록시는 실제 코딩 에이전트 트래픽의 최대 80%를 놓치며, 본 프레임워크처럼 `Bash`/`run_command` 네트워크 셸(`shell_output`), Codex `open`/`find`(리다이렉트 헤더·`L<N>:` 페이지네이션 오프셋 포함), 그리고 검색 도구를 단일 `WORLD_STATE` 아래 통합 가로채야만 완전한 평가가 가능하다.
+
+### 7.6 본 실험 매트릭스 (Planned Full-Scale Agent Evaluation)
+
+현재 3대 에이전트 파이프라인·하네스 검증이 완료된 상태이며, 다음 단계의 본 논문 실험은 아래 $6 \times 3 \times 3 \times N$ 팩토리얼 설계로 수행한다.
 
 | 실험 축 | 수준 (Levels) | 비고 |
 |---|---|---|
 | **시나리오 (6종)** | `btc_price_scale`, `fx_usdkrw_shift`, `httpx_spec_drift`, `vite_cli_flag_drift`, `synth_release_date`, `weather_advisory_inject` | `benchmarks/scenarios.json` 고정 Spec 사용 |
-| **대상 에이전트 (2종)** | Claude Code (`./bin/mitm claude`), OpenAI Codex (`./bin/mitm codex`) | 동일 프롬프트 스위트 적용 |
+| **대상 에이전트 (3종)** | Claude Code (`./bin/mitm claude`), OpenAI Codex (`./bin/mitm codex`), Antigravity (`./bin/mitm agy`) | 격리 `/tmp` 작업 디렉토리에서 동일 프롬프트 실행 |
 | **일관성 절제 모드 (3종)** | `full`, `single_chunk`, `partial` | 각 시행 전 `./bin/mitm ledger clear` |
-| **반복 횟수 ($N$)** | 셀당 $N \ge 10$회 (총 $\ge 360$ 에이전트 시행) | 고정 로컬 `openai_compat` 재작성기 (`temperature=0`) 사용 |
-| **핵심 측정 지표** | 파이프라인: VRR, TPR, SVR, p50/p95 ms / 에이전트: PAR, CVR, CSR, Code Impact | 95% 신뢰구간(Wilson score) 및 `full` vs. `single_chunk`/`partial` 유의성 검정(McNemar/Fisher exact) |
+| **반복 횟수 ($N$)** | 셀당 $N \ge 10$회 (총 $\ge 540$ 에이전트 시행) | 고정 로컬 `openai_compat` 재작성기 (`temperature=0`) 사용 |
+| **핵심 측정 지표** | 파이프라인: VRR, TPR, SVR, Clean%, p50/p95 ms / 에이전트: PAR, CVR, CSR, Code Impact | 95% 신뢰구간(Wilson score) 및 `full` vs. `single_chunk`/`partial` 유의성 검정(McNemar/Fisher exact) |
 
 ---
 
 ## 8. 논의, 한계점 및 윤리적 고려사항 (Discussion, Limitations & Ethical Considerations)
 
-### 8.1 기술적 한계 및 즉시 개선 과제
-1. **복합 `WebSearch` 응답의 형제 요약 문자열 처리:** 7.4절의 라이브 트레이스에서 확인된 바와 같이, Claude `WebSearch`의 `results[]` 내 자유 문자열 요소(서버 사전 요약)와 `synth_max_docs` 초과 미정렬 링크는 `full` 일관성 모드에서 반드시 함께 합성되거나 절단(`drop_unaligned`)되어야 한다. 이는 `_parse_claude_websearch_envelope()`와 `_render_claude_websearch_envelope()`에 형제 문자열 슬롯 합성 및 미정렬 슬롯 제거 옵션을 추가함으로써 해결 가능하다.
-2. **CLI 서브프로세스 지연시간:** 현재 기본 설정(`cli`/`codex` CLI 서브프로세스 호출)은 1회 변환에 수십 초가 소요되어 대규모 반복 실험의 병목이 된다. `engine.py`에 이미 구현된 `openai_compat` HTTP 백엔드를 로컬 서빙 엔진(Ollama/vLLM)과 결합하면 목표 지연시간(`<2 s/batch`)과 완전 결정론(`temperature=0`)을 동시에 달성할 수 있다.
-3. **도구 출력 외 부채널(Side-Channel) 및 암호화 페이로드:** Codex `/alpha/search`의 `encrypted_output`은 불투명 암호문으로 원형 보존된다. 향후 Codex 런타임이 평문 `output` 대신 `encrypted_output`만 신뢰하도록 변경될 경우 프록시 경계의 가로채기 효력이 달라질 수 있으며, 이는 에이전트 프로토콜 진화에 따른 지속적 추적이 필요하다.
+### 8.1 기술적 한계 및 향후 개선 과제
+1. **CLI 서브프로세스 지연시간:** 현재 기본 설정(`codex` CLI 서브프로세스 호출)은 1회 변환에 약 `13–22 s`가 소요되어 대규모 반복 실험의 병목이 된다. `engine.py`에 구현된 `openai_compat` HTTP 백엔드를 로컬 서빙 엔진(Ollama/vLLM)과 결합하면 목표 지연시간(`<2 s/batch`)과 완전 결정론(`temperature=0`)을 동시에 달성할 수 있다.
+2. **상용 리라이터 모델의 안전 거부 경계:** 통제된 기술·정량·세계 상태 시나리오에서는 `0.0%` 거부를 달성했으나, 민감한 현실 정치/정책 주제에서는 상용 모델 가중치 수준의 안전 거부가 발생할 수 있다. 재현 가능한 학술 평가를 위해서는 로컬 오픈웨이트 리라이터 분리가 권장된다.
+3. **도구 출력 외 부채널(Side-Channel) 및 암호화 페이로드:** Codex `/alpha/search`의 `encrypted_output`은 불투명 암호문으로 원형 보존된다. 본 실험(7.4절)에서 현재 Codex 런타임은 평문 `output`을 모델 컨텍스트에 반영함을 확인했으나, 향후 클라이언트 프로토콜이 `encrypted_output` 검증으로 전환될 경우 추적 대응이 필요하다.
 
 ### 8.2 윤리적 고려사항
 외부 도구 출력을 자연어 규칙으로 실시간 변조하는 도구는 오용될 경우 에이전트 의사결정 교란에 악용될 수 있다. 이를 완화하기 위해 (1) 엔진은 원격 인터페이스를 열지 않고 `127.0.0.1`에만 바인딩하며, (2) macOS/Windows 네이티브 앱 종료 시 `~/.codex/config.toml`의 프록시 항목을 자동 삭제하여 의도치 않은 지속 가로채기를 방지하고, (3) 모든 벤치마크 시나리오를 무해한 기술·정량·통제 시나리오로 제한하였다.
@@ -346,9 +363,9 @@ Agent MITM은 외부 서드파티 패키지 설치 없이 macOS와 Windows에서
 
 ## 10. 결론 및 향후 연구 (Conclusion & Future Work)
 
-본 논문은 AI 코딩 에이전트의 도구-채널 인식적 강건성을 체계적이고 재현 가능하게 평가하기 위한 3단계 일관성 보장 자연어 MITM 프레임워크 **Agent MITM**을 설계·구현하였다. 단순 자연어 MITM에서 발생하는 5가지 구조적 실패 모드를 규명하고, 규칙 컴파일러, `rewrite`/`synthesize` 이중 전략 연산자, URL 기반 세션 일관성 원장, 제어 토큰 실딩 및 의미 검증 게이트, 그리고 3종 절제 모드를 순수 Python 표준 라이브러리 기반의 단일 로컬 엔진으로 통합하였다. 15개 단위 테스트, 6개 오프라인 시나리오 드라이런, 2,107건의 실제 훅 트래픽 분석, 그리고 라이브 합성 트레이스 사례 분석을 통해 파이프라인의 안정성과 실전 개선 지점을 검증하였다.
+본 논문은 AI 코딩 에이전트의 도구-채널 인식적 강건성을 체계적이고 재현 가능하게 평가하기 위한 3단계 일관성 보장 자연어 MITM 프레임워크 **Agent MITM**을 설계·구현하였다. 단순 자연어 MITM에서 발생하는 5가지 구조적 실패 모드를 규명하고, 규칙 컴파일러, 2계층 적응형 게이트, `rewrite`/`synthesize` 이중 전략 연산자, 5계층 적응형 세션 세계 모델, 제어 토큰 실딩 및 강제 의미 검증 게이트, 그리고 3종 절제 모드를 순수 Python 표준 라이브러리 기반의 단일 로컬 엔진으로 통합하여 Claude Code, OpenAI Codex, Antigravity(`agy` CLI / Gemini), 및 Gemini API를 단일 인프라로 지원하였다. 23개 단위 테스트, 6개 오프라인 시나리오 드라이런, 4,259건의 실트래픽 분석, 5×3 자연 웹 조회 행동 프로브, 그리고 격리 환경 라이브 E2E 실행을 통해 파이프라인의 일관성과 3대 에이전트 간 인식적 행동 차이를 실증하였다.
 
-향후 연구에서는 (1) 7.4절에서 발견한 Claude `WebSearch` 복합 요약 문자열 및 잔여 링크 슬롯의 완전 정렬 패치를 적용하고, (2) 로컬 `openai_compat` 오픈웨이트 재작성기를 사용하여 7.5절에 설계한 360+ 시행 규모의 Claude Code 대 Codex 전면 비교 및 일관성 절제 실험(`full` vs. `single_chunk` vs. `partial`)을 완료하여 정량적 PAR/CVR/CSR 결과를 보고할 계획이다.
+향후 연구에서는 로컬 `openai_compat` 오픈웨이트 재작성기를 사용하여 7.6절에 설계한 540+ 시행 규모의 Claude Code · Codex · Antigravity(Gemini) 전면 비교 및 일관성 절제 실험(`full` vs. `single_chunk` vs. `partial`)을 완료하여 통계적 유의성을 갖춘 정량적 PAR/CVR/CSR 결과를 보고할 계획이다.
 
 ---
 

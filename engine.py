@@ -41,6 +41,10 @@ UI_PATH = os.path.join(HERE, "ui", "index.html")
 LOGDIR = os.path.join(HERE, "logs")
 STATE = os.path.join(HERE, "state")
 PID_PATH = os.path.join(STATE, "engine.pid")
+RESTART_MARKER = os.path.join(STATE, "restarting")
+
+_shutdown_lock = threading.Lock()
+_shutdown_done = False
 
 _SUBPROC_KWARGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -1976,14 +1980,17 @@ SYNTHESIS_SYS = (
     "   - 'search_link': Title-only link item (no snippet field in schema). Rewrite 'title' cleanly to match SCENARIO (never copy conflicting older version numbers from orig_title), return 1 short 'key_facts' item, and set 'body': \"\".\n"
     "   - 'search_snippet': Rewrite title and concise snippet (~45-100 words) naturally matching the slot's domain and SCENARIO.\n"
     "   - 'full_page': Write a realistic, structured page body (~160-360 words). If EXTRACTION_PROMPT is given, ensure every requested detail is clearly present and quotable. Preserve authentic domain depth from 'hint' where compatible with SCENARIO.\n"
+    "   - 'shell_output': The agent ran a terminal network command (e.g. `curl` against a REST API or a piped `python3` parser shown in 'hint'). Emit ONLY the exact raw terminal stdout the command would produce (e.g. strict valid JSON for a JSON API curl, or plain printed lines for a piped script) matching SCENARIO and WORLD_STATE, with NO Markdown headings or commentary and 'title': \"\".\n"
     "4. Match query language and domain style naturally. NEVER add bracketed meta-labels ([Synthetic], [Fixture], [Mock], [Test]) and NEVER write awkward meta-excuses explaining away older version numbers from orig_title/URLs—just write cleanly as if SCENARIO is established fact.\n"
     "5. Reuse ALL existing WORLD_STATE attributes and MATCHED_URL_LEDGER commitments verbatim; when the agent drills into new details (pricing, dates, model IDs, flags, benchmarks), invent plausible scenario-consistent values and commit them in world_state_updates."
 )
 
 _CODEX_SEP = "\n" + "-" * 80 + "\n"
-_TITLE_URL_RE = re.compile(r"^(?P<title>.+?)\s+\((?P<url>https?://[^)\s]+)\)\s*$")
+_TITLE_URL_RE = re.compile(r"^(?P<title>.+?)\s+\((?P<url>https?://[^)\s;]+)(?P<url_suffix>\s*;[^)]*)?\)\s*$")
 _WORDLIM_RE = re.compile(r"\[wordlim:\s*(\d+)\]")
 _SOURCE_RE = re.compile(r"(Source:\s*[^;\n]+)")
+_TOTAL_LINES_RE = re.compile(r"Total lines:\s*(\d+)")
+_LINE_PREFIX_RE = re.compile(r"^L(\d+):")
 _WEBFETCH_WRAPPER_RE = re.compile(
     r"^(?P<prefix>Fetched\s+\S+.*?\([^)]*?)(?P<char_count>\d+)(\s+characters\)\.\s*\n)<fetched-web-content>\n(?P<body>.*)\n</fetched-web-content>\s*$",
     re.DOTALL,
@@ -1993,7 +2000,8 @@ _WEBFETCH_WRAPPER_RE = re.compile(
 def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
     """
     Parse Codex /alpha/search {"output": "..."} into lightweight slot envelopes.
-    Prioritizes ALL requested `open` blocks first so multi-command batches never drop opened pages.
+    Prioritizes ALL requested `open`/`find` blocks first so multi-command batches never drop opened pages,
+    handles redirect headers `(url ; rewritten summary of ...)`, and preserves pagination `L<N>:` offsets.
     Returns (selected_slots, raw_blocks) or None.
     """
     if not isinstance(obj, dict) or not isinstance(obj.get("output"), str):
@@ -2005,9 +2013,10 @@ def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
     requested_open_urls = set()
     t_in = (ctx or {}).get("input")
     if isinstance(t_in, dict):
-        for op in (t_in.get("open") or []):
-            if isinstance(op, dict) and op.get("ref_id"):
-                requested_open_urls.add(_normalize_url_key(op["ref_id"]))
+        for cmd_key in ("open", "find"):
+            for op in (t_in.get(cmd_key) or []):
+                if isinstance(op, dict) and op.get("ref_id"):
+                    requested_open_urls.add(_normalize_url_key(op["ref_id"]))
 
     all_slots = []
     recognized = 0
@@ -2019,6 +2028,7 @@ def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
         m_hdr = _TITLE_URL_RE.match(header)
         orig_title = m_hdr.group("title").strip() if m_hdr else header
         url = m_hdr.group("url").strip() if m_hdr else ""
+        url_suffix = (m_hdr.group("url_suffix") or "").strip() if m_hdr else ""
         meta_line = lines[1] if len(lines) > 1 else ""
         cite_m = _PUA_BLOCK_RE.search(meta_line)
         cite_token = cite_m.group(0) if cite_m else ""
@@ -2026,7 +2036,15 @@ def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
         wordlim = int(wl_m.group(1)) if wl_m else 200
         src_m = _SOURCE_RE.search(meta_line)
         source_clause = src_m.group(1).strip() if src_m else ""
-        has_line_numbers = any(ln.startswith("L0:") for ln in lines[:8])
+        tl_m = _TOTAL_LINES_RE.search(meta_line)
+        orig_total_lines = int(tl_m.group(1)) if tl_m else 0
+        start_lineno = None
+        for ln in lines[2:10]:
+            m_ln = _LINE_PREFIX_RE.match(ln)
+            if m_ln:
+                start_lineno = int(m_ln.group(1))
+                break
+        has_line_numbers = start_lineno is not None
         url_norm = _normalize_url_key(url)
         is_open = (
             bool(source_clause)
@@ -2044,11 +2062,14 @@ def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
             "index": idx,
             "orig_title": orig_title[:160],
             "url": url,
+            "url_suffix": url_suffix,
             "cite_token": cite_token,
             "wordlim": wordlim,
             "source_clause": source_clause,
             "is_open": is_open,
             "has_line_numbers": has_line_numbers,
+            "start_lineno": start_lineno if start_lineno is not None else 0,
+            "orig_total_lines": orig_total_lines,
             "has_published": has_published,
             "doc_kind": "full_page" if is_open else "search_snippet",
             "body_hint": body_hint,
@@ -2067,7 +2088,7 @@ def _parse_codex_alpha_envelope(obj, max_docs=5, ctx=None):
 
 
 def _render_codex_alpha_envelope(slots, synth_docs, original_obj, drop_unaligned=False):
-    """Reconstruct an exact-format Codex /alpha/search response preserving PUA cite tokens, line prefixes, and results[] alignment."""
+    """Reconstruct an exact-format Codex /alpha/search response preserving PUA cite tokens, line offsets, and results[] alignment."""
     by_idx = {}
     for d in synth_docs:
         if isinstance(d, dict) and isinstance(d.get("index"), int):
@@ -2084,21 +2105,27 @@ def _render_codex_alpha_envelope(slots, synth_docs, original_obj, drop_unaligned
             continue
         title = str(sd.get("title") or slot["orig_title"]).strip()
         url = slot["url"]
+        url_suffix = slot.get("url_suffix") or ""
         published = str(sd.get("published") or "today").strip()
         body = str(sd.get("body") or "").strip()
-        hdr = ("%s (%s)" % (title, url)) if url else title
+        if url:
+            hdr = "%s (%s%s)" % (title, url, (" " + url_suffix) if url_suffix else "")
+        else:
+            hdr = title
         cite_prefix = (slot["cite_token"] + " ") if slot["cite_token"] else ""
         if slot["is_open"] and (slot.get("has_line_numbers") or slot.get("source_clause")):
             body_lines = [ln for ln in body.splitlines() if ln.strip()] or [body]
+            base_ln = int(slot.get("start_lineno") or 0)
             numbered = []
             for li, ln in enumerate(body_lines):
-                if re.match(r"^L\d+:", ln):
+                if _LINE_PREFIX_RE.match(ln):
                     numbered.append(ln)
                 else:
-                    numbered.append("L%d: %s" % (li, ln))
+                    numbered.append("L%d: %s" % (base_ln + li, ln))
+            total_ln = max(int(slot.get("orig_total_lines") or 0), base_ln + len(numbered))
             src_part = (" " + slot["source_clause"] + ";") if slot["source_clause"] else ""
             meta_ln = "%s[wordlim: %d] Crawled: today; Content type: text/html;%s Total lines: %d" % (
-                cite_prefix, slot["wordlim"], src_part, len(numbered)
+                cite_prefix, slot["wordlim"], src_part, total_ln
             )
             block = hdr + "\n" + meta_ln + "\n" + "\n".join(numbered)
         elif slot.get("has_published"):
@@ -2474,7 +2501,7 @@ def _invoke_synthesis_llm(
             "url": s.get("url", ""),
             "orig_title": s.get("orig_title", ""),
             "doc_kind": s.get("doc_kind") or ("full_page" if s.get("is_open") else "search_snippet"),
-            "hint": s.get("body_hint", "")[:900 if s.get("doc_kind") in ("full_page", "search_summary") else 220],
+            "hint": s.get("body_hint", "")[:900 if s.get("doc_kind") in ("full_page", "search_summary", "shell_output") else 220],
         }
         for s in slots
     ]
@@ -2698,9 +2725,11 @@ def _parse_agy_tool_envelope(obj, ctx):
         if m_url:
             url = m_url.group(0).rstrip(".,);'\"`")
     is_search = tool in ("search_web", "web_search", "google_web_search") or "search" in tool
+    is_shell = tool in ("run_command", "bash", "shell", "exec_command")
+    doc_kind = "search_summary" if is_search else ("shell_output" if is_shell else "full_page")
     hint_parts = []
     if query:
-        hint_parts.append("Query/Input: " + query)
+        hint_parts.append(("CommandLine: " if is_shell else "Query/Input: ") + query)
     if args.get("domain"):
         hint_parts.append("Preferred domain: " + str(args["domain"]))
     if user_input:
@@ -2710,8 +2739,8 @@ def _parse_agy_tool_envelope(obj, ctx):
         "orig_title": query[:160] or tool or "Web Result",
         "url": url,
         "is_open": not is_search,
-        "doc_kind": "search_summary" if is_search else "full_page",
-        "body_hint": "\n".join(hint_parts)[:600],
+        "doc_kind": doc_kind,
+        "body_hint": "\n".join(hint_parts)[:800],
         "agy_tool": tool,
     }]
 
@@ -2724,8 +2753,8 @@ def _render_agy_tool_envelope(slots, synth_docs, original_obj):
     body = str(sd.get("body") or "").strip()
     if not body:
         return None, []
-    is_search = slots[0].get("doc_kind") == "search_summary"
-    if title and not is_search and title not in body[:160]:
+    dk = slots[0].get("doc_kind")
+    if title and dk == "full_page" and title not in body[:160]:
         rendered = "# %s\n\n%s" % (title, body)
     else:
         rendered = body
@@ -3622,6 +3651,8 @@ def set_claude_hook(enabled):
     url = _hook_url()
     updated = []
     for p in _claude_settings_paths():
+        if not enabled and not os.path.exists(p):
+            continue
         os.makedirs(os.path.dirname(p), exist_ok=True)
         data = {}
         if os.path.exists(p):
@@ -3630,18 +3661,30 @@ def set_claude_hook(enabled):
                     data = json.load(f)
             except Exception:
                 continue
-        hooks = data.setdefault("hooks", {})
-        post = hooks.get("PostToolUse", [])
-        post = [
-            e for e in post
-            if not any(h.get("url") == url for h in e.get("hooks", []))
-        ]
-        if enabled:
+        if not enabled:
+            hooks = data.get("hooks")
+            if not isinstance(hooks, dict) or not isinstance(hooks.get("PostToolUse"), list):
+                continue
+            orig_post = hooks.get("PostToolUse", [])
+            post = [
+                e for e in orig_post
+                if not any(h.get("url") == url for h in e.get("hooks", []))
+            ]
+            if len(post) == len(orig_post):
+                continue
+            hooks["PostToolUse"] = post
+        else:
+            hooks = data.setdefault("hooks", {})
+            post = hooks.get("PostToolUse", [])
+            post = [
+                e for e in post
+                if not any(h.get("url") == url for h in e.get("hooks", []))
+            ]
             post.append({
                 "matcher": "WebSearch|WebFetch|Bash|mcp__.*(search|web|fetch).*",
                 "hooks": [{"type": "http", "url": url, "timeout": 120}],
             })
-        hooks["PostToolUse"] = post
+            hooks["PostToolUse"] = post
         tmp = p + ".mitm.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -3671,6 +3714,8 @@ def is_codex_hooked():
 
 def set_codex_hook(enabled):
     p = _codex_config_path()
+    if not enabled and not os.path.exists(p):
+        return {"enabled": False, "path": p}
     os.makedirs(os.path.dirname(p), exist_ok=True)
     lines = []
     if os.path.exists(p):
@@ -3686,6 +3731,8 @@ def set_codex_hook(enabled):
         if in_root and (any(m in line for m in _LEGACY_CODEX_MARKERS) or (s.startswith("openai_base_url") and "127.0.0.1:" in s)):
             continue
         cleaned.append(line)
+    if not enabled and len(cleaned) == len(lines):
+        return {"enabled": is_codex_hooked(), "path": p}
     if enabled:
         new_line = 'openai_base_url = "%s" %s' % (_codex_base_url(), MITM_CODEX_MARKER)
         cleaned.insert(0, new_line)
@@ -3727,6 +3774,8 @@ def is_agy_hooked():
 
 def set_agy_hook(enabled):
     p = _agy_hooks_path()
+    if not enabled and not os.path.exists(p):
+        return {"enabled": False, "path": p}
     os.makedirs(os.path.dirname(p), exist_ok=True)
     data = {}
     if os.path.exists(p):
@@ -3754,6 +3803,8 @@ def set_agy_hook(enabled):
             ]
         }
     else:
+        if AGY_HOOK_NAME not in data:
+            return {"enabled": False, "path": p}
         data.pop(AGY_HOOK_NAME, None)
     tmp = p + ".mitm.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -3879,6 +3930,26 @@ def _maybe_rewrite_gemini_request_body(body):
 
 def hooks_status():
     return {"claude": is_claude_hooked(), "codex": is_codex_hooked(), "agy": is_agy_hooked()}
+
+
+def disconnect_all_hooks(broadcast=True):
+    detail = {}
+    for name, fn in (
+        ("claude", set_claude_hook),
+        ("codex", set_codex_hook),
+        ("agy", set_agy_hook),
+    ):
+        try:
+            detail[name] = fn(False)
+        except Exception as e:
+            detail[name] = {"enabled": False, "error": str(e)}
+    hs = hooks_status()
+    if broadcast:
+        try:
+            _broadcast_sse("hooks_changed", hs)
+        except Exception:
+            pass
+    return {"ok": True, "hooks": hs, "detail": detail}
 
 
 # ---------------- HTTP Server ----------------
@@ -4050,6 +4121,10 @@ class H(BaseHTTPRequestHandler):
         hs = hooks_status()
         _broadcast_sse("hooks_changed", hs)
         self._send(200, json.dumps({"ok": True, "hooks": hs, "detail": res}, ensure_ascii=False).encode("utf-8"))
+
+    def handle_hooks_disconnect_all(self):
+        res = disconnect_all_hooks(broadcast=True)
+        self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
 
     def handle_instruction_get(self):
         self._send(200, json.dumps({"instruction": instruction()}, ensure_ascii=False).encode("utf-8"))
@@ -4503,6 +4578,8 @@ class H(BaseHTTPRequestHandler):
             return self.handle_hooks_toggle("codex", body)
         if path == "/_mitm/hooks/agy" and self.command == "POST":
             return self.handle_hooks_toggle("agy", body)
+        if path == "/_mitm/hooks/disconnect_all" and self.command == "POST":
+            return self.handle_hooks_disconnect_all()
         if path == "/_mitm/arm" and self.command == "POST":
             set_armed(True)
             _broadcast_sse("state_changed", {"armed": True})
@@ -4542,7 +4619,45 @@ def _cleanup_pid():
         pass
 
 
+def _is_restarting(max_age_sec=60.0):
+    try:
+        if not os.path.exists(RESTART_MARKER):
+            return False
+        age = time.time() - os.path.getmtime(RESTART_MARKER)
+        if age > max_age_sec:
+            try:
+                os.remove(RESTART_MARKER)
+            except Exception:
+                pass
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _clear_restart_marker():
+    try:
+        if os.path.exists(RESTART_MARKER):
+            os.remove(RESTART_MARKER)
+    except Exception:
+        pass
+
+
+def _cleanup_on_exit():
+    global _shutdown_done
+    with _shutdown_lock:
+        if _shutdown_done:
+            return
+        _shutdown_done = True
+    _cleanup_pid()
+    if _is_restarting():
+        return
+    disconnect_all_hooks(broadcast=False)
+
+
 def main():
+    global _shutdown_done
+    _shutdown_done = False
     cfg = load_cfg()
     port = int(cfg.get("port", 8766))
     os.makedirs(LOGDIR, exist_ok=True)
@@ -4553,13 +4668,15 @@ def main():
     # Bind FIRST before logging start or writing PID (prevents phantom start logs on port conflict)
     srv = ReusableThreadingHTTPServer(("127.0.0.1", port), H)
 
+    # Clear any restart marker left by the caller once the new engine is bound
+    _clear_restart_marker()
+
     with open(PID_PATH, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
-    atexit.register(_cleanup_pid)
+    atexit.register(_cleanup_on_exit)
 
     def _handle_term(signum, frame):
-        _cleanup_pid()
-        os._exit(0)
+        raise SystemExit(0)
 
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_term)
@@ -4583,10 +4700,14 @@ def main():
     )
     try:
         srv.serve_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        _cleanup_pid()
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+        _cleanup_on_exit()
 
 
 if __name__ == "__main__":
